@@ -53,6 +53,97 @@ rules_version = '2';
 //   - uid: string (required, immutable, must equal request.auth.uid, 1..128 chars)
 //   - updatedAt: number | timestamp (required, >= 0 if number) - reservation timestamp
 //
+// Collection: friendships
+// Document ID: {pairId} (canonical sorted pair "<uidA>_<uidB>" where uidA < uidB)
+// Access: Accepted friendships are publicly readable (for public friend lists/counts);
+//   pending requests are private and readable ONLY by the requester and recipient
+//   (with participant-scoped get on non-existent pairIds for transactional creates).
+//   Authenticated create by requester with status 'pending'; update ONLY by recipient
+//   to transition 'pending' -> 'accepted'; delete by either participant in users.
+//   NO PII is permitted in this document.
+// Fields:
+//   - users: list<string> (required, immutable, size == 2, [uidA, uidB], each 1..128 chars,
+//       users[0] < users[1], pairId == users[0] + '_' + users[1])
+//   - requesterUid: string (required, immutable, 1..128 chars, in users, == auth.uid on create)
+//   - recipientUid: string (required, immutable, 1..128 chars, in users, != requesterUid)
+//   - status: string (required, enum: 'pending' | 'accepted'; must be 'pending' on create)
+//   - createdAt: number | timestamp (required, immutable, >= 0 if number)
+//   - updatedAt: number | timestamp (required, >= 0 if number)
+//
+// Collection: recommendations
+// Document ID: {recId} (client-generated recommendation ID, 1..128 chars)
+// Access: Private to sender (fromUid) and recipient (toUid).
+//   Authenticated create by sender (fromUid == auth.uid, toUid != fromUid, read == false)
+//   ONLY when sender and recipient have an accepted friendship; update ONLY by recipient
+//   to toggle 'read' boolean (all other fields immutable); delete by sender or recipient.
+//   NO PII is permitted in this document.
+// Fields:
+//   - id: string (required, immutable, must equal {recId}, 1..128 chars)
+//   - fromUid: string (required, immutable, 1..128 chars, == auth.uid on create)
+//   - toUid: string (required, immutable, 1..128 chars, != fromUid)
+//   - mediaType: string (required, enum: 'book' | 'music' | 'movie' | 'tv')
+//   - isSong: bool (required)
+//   - title: string (required, 1..200 chars)
+//   - creator: string (required, 0..200 chars)
+//   - year: number | null (required, -5000..3000 when non-null)
+//   - coverSeed: number (required)
+//   - note: string (required, 0..1000 chars)
+//   - read: bool (required, must be false on create)
+//   - createdAt: number | timestamp (required, immutable, >= 0 if number)
+//   - albumTitle: string | null (optional, <= 200 chars)
+//   - coverUrl: string | null (optional, <= 300000 chars, http(s)/data:image/empty)
+//   - deezerAlbumId: number | null (optional, >= 0 when non-null)
+//   - itunesCollectionId: number | null (optional, >= 0 when non-null)
+//
+// Collection: posts
+// Document ID: {postId} (client-generated post ID, 1..128 chars)
+// Access: Public read (general community feed). Authenticated create by author
+//   with likedBy == [] and commentCount == 0. Authenticated update ONLY for
+//   toggling own UID in likedBy or incrementing/decrementing commentCount by 1
+//   (all other fields immutable). Delete by post author only.
+//   NO PII is permitted in this document.
+// Fields:
+//   - id: string (required, immutable, must equal {postId}, 1..128 chars)
+//   - authorUid: string (required, immutable, == auth.uid on create, 1..128 chars)
+//   - kind: string (required, immutable, enum: 'post' | 'rec_request')
+//   - mediaFocus: string (required, enum: 'any' | 'book' | 'music' | 'movie' | 'tv')
+//   - text: string (required, 1..1500 chars)
+//   - attachedMedia: map | null (optional, keys subset of type/title/creator/year/rating/coverUrl/coverSeed/isSong/albumTitle/deezerAlbumId/itunesCollectionId)
+//   - linkedMedia: list<map> | null (optional, <= 4 items, each validated as attachedMedia)
+//   - likedBy: list<string> (required, <= 5000 items, empty on create)
+//   - commentCount: number (required, 0..100000, 0 on create)
+//   - createdAt: number | timestamp (required, immutable, >= 0 if number)
+//
+// Collection: posts/{postId}/comments
+// Document ID: {commentId} (client-generated comment ID, 1..128 chars)
+// Access: Public read. Authenticated create by author on an existing parent post.
+//   No in-place updates. Delete by comment author or parent post author.
+//   NO PII is permitted in this document.
+// Fields:
+//   - id: string (required, must equal {commentId}, 1..128 chars)
+//   - postId: string (required, must equal {postId}, 1..128 chars)
+//   - authorUid: string (required, == auth.uid on create, 1..128 chars)
+//   - text: string (required, 1..1000 chars)
+//   - createdAt: number | timestamp (required, >= 0 if number)
+//
+// Collection: notifications
+// Document ID: {notifId} (client-generated notification ID, 1..128 chars)
+// Access: Private to recipient (toUid) and sender (fromUid). Authenticated create
+//   by sender (fromUid == auth.uid, toUid != fromUid, read == false). Update ONLY
+//   by recipient to toggle 'read' boolean (all other fields immutable). Delete by
+//   recipient or sender.
+//   NO PII is permitted in this document.
+// Fields:
+//   - id: string (required, immutable, must equal {notifId}, 1..128 chars)
+//   - toUid: string (required, immutable, 1..128 chars, != fromUid)
+//   - fromUid: string (required, immutable, == auth.uid on create, 1..128 chars)
+//   - type: string (required, immutable, enum: 'like' | 'comment')
+//   - postId: string (required, immutable, 1..128 chars)
+//   - postExcerpt: string (required, immutable, 0..160 chars)
+//   - commentText: string | null (optional, immutable, 0..300 chars when non-null)
+//   - read: bool (required, must be false on create)
+//   - createdAt: number | timestamp (required, immutable, >= 0 if number)
+//
 // ===============================================================
 
 service cloud.firestore {
@@ -107,6 +198,52 @@ service cloud.firestore {
          (val.size() >= 8 && val[0:8] == 'https://') ||
          (val.size() >= 7 && val[0:7] == 'http://') ||
          (val.size() >= 11 && val[0:11] == 'data:image/'));
+    }
+
+    // Check if uid is one of the two participants encoded in canonical pairId ("<uidA>_<uidB>")
+    function isPairParticipant(pairId, uid) {
+      return pairId is string &&
+        uid is string &&
+        pairId.size() > uid.size() + 1 &&
+        (pairId[0:uid.size() + 1] == uid + '_' ||
+          pairId[pairId.size() - uid.size() - 1:pairId.size()] == '_' + uid);
+    }
+
+    // Build canonical sorted friendship pair ID for two UIDs
+    function friendshipPairId(uid1, uid2) {
+      return uid1 < uid2 ? uid1 + '_' + uid2 : uid2 + '_' + uid1;
+    }
+
+    // Check if two users share an accepted friendship document
+    function areFriends(uid1, uid2) {
+      return uid1 is string &&
+        uid2 is string &&
+        uid1.size() >= 1 &&
+        uid2.size() >= 1 &&
+        uid1 != uid2 &&
+        exists(/databases/$(database)/documents/friendships/$(friendshipPairId(uid1, uid2))) &&
+        get(/databases/$(database)/documents/friendships/$(friendshipPairId(uid1, uid2))).data.status == 'accepted';
+    }
+
+    // Verify a likedBy list update only adds or removes the caller's own UID
+    function isValidSelfLikeToggle(beforeList, afterList, uid) {
+      return beforeList is list &&
+        afterList is list &&
+        afterList.size() <= 5000 &&
+        uid is string &&
+        uid.size() >= 1 &&
+        (
+          (!(uid in beforeList) &&
+            uid in afterList &&
+            afterList.size() == beforeList.size() + 1 &&
+            afterList.toSet().difference(beforeList.toSet()) == [uid].toSet() &&
+            beforeList.toSet().difference(afterList.toSet()).size() == 0) ||
+          (uid in beforeList &&
+            !(uid in afterList) &&
+            afterList.size() + 1 == beforeList.size() &&
+            beforeList.toSet().difference(afterList.toSet()) == [uid].toSet() &&
+            afterList.toSet().difference(beforeList.toSet()).size() == 0)
+        );
     }
 
     // ===============================================================
@@ -241,6 +378,245 @@ service cloud.firestore {
         ((data.updatedAt is number && data.updatedAt >= 0) || data.updatedAt is timestamp);
     }
 
+    function isValidFriendship(data, pairId) {
+      return hasOnlyAllowedFields([
+          'users',
+          'requesterUid',
+          'recipientUid',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        hasRequiredFields([
+          'users',
+          'requesterUid',
+          'recipientUid',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.users is list &&
+        data.users.size() == 2 &&
+        data.users[0] is string && data.users[0].size() >= 1 && data.users[0].size() <= 128 &&
+        data.users[1] is string && data.users[1].size() >= 1 && data.users[1].size() <= 128 &&
+        data.users[0] < data.users[1] &&
+        pairId == data.users[0] + '_' + data.users[1] &&
+        data.requesterUid is string &&
+        data.requesterUid.size() >= 1 && data.requesterUid.size() <= 128 &&
+        data.requesterUid in data.users &&
+        data.recipientUid is string &&
+        data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128 &&
+        data.recipientUid in data.users &&
+        data.recipientUid != data.requesterUid &&
+        data.status is string &&
+        data.status in ['pending', 'accepted'] &&
+        ((data.createdAt is number && data.createdAt >= 0) || data.createdAt is timestamp) &&
+        ((data.updatedAt is number && data.updatedAt >= 0) || data.updatedAt is timestamp);
+    }
+
+    function isValidRecommendation(data, recId) {
+      return hasOnlyAllowedFields([
+          'id',
+          'fromUid',
+          'toUid',
+          'mediaType',
+          'isSong',
+          'title',
+          'creator',
+          'year',
+          'coverSeed',
+          'note',
+          'read',
+          'createdAt',
+          'albumTitle',
+          'coverUrl',
+          'deezerAlbumId',
+          'itunesCollectionId'
+        ]) &&
+        hasRequiredFields([
+          'id',
+          'fromUid',
+          'toUid',
+          'mediaType',
+          'isSong',
+          'title',
+          'creator',
+          'year',
+          'coverSeed',
+          'note',
+          'read',
+          'createdAt'
+        ]) &&
+        data.id is string && data.id == recId && data.id.size() >= 1 && data.id.size() <= 128 &&
+        data.fromUid is string && data.fromUid.size() >= 1 && data.fromUid.size() <= 128 &&
+        data.toUid is string && data.toUid.size() >= 1 && data.toUid.size() <= 128 &&
+        data.toUid != data.fromUid &&
+        data.mediaType is string && data.mediaType in ['book', 'music', 'movie', 'tv'] &&
+        data.isSong is bool &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.creator is string && data.creator.size() <= 200 &&
+        (data.year == null || (data.year is number && data.year >= -5000 && data.year <= 3000)) &&
+        data.coverSeed is number &&
+        data.note is string && data.note.size() <= 1000 &&
+        data.read is bool &&
+        ((data.createdAt is number && data.createdAt >= 0) || data.createdAt is timestamp) &&
+        (!('albumTitle' in data) ||
+          data.albumTitle == null ||
+          (data.albumTitle is string && data.albumTitle.size() <= 200)) &&
+        (!('coverUrl' in data) ||
+          data.coverUrl == null ||
+          isValidImageUrlOrEmpty(data.coverUrl, 300000)) &&
+        (!('deezerAlbumId' in data) ||
+          data.deezerAlbumId == null ||
+          (data.deezerAlbumId is number && data.deezerAlbumId >= 0)) &&
+        (!('itunesCollectionId' in data) ||
+          data.itunesCollectionId == null ||
+          (data.itunesCollectionId is number && data.itunesCollectionId >= 0));
+    }
+
+    function isValidAttachedMedia(media) {
+      return media is map &&
+        media.keys().hasOnly([
+          'type',
+          'title',
+          'creator',
+          'year',
+          'rating',
+          'coverUrl',
+          'coverSeed',
+          'isSong',
+          'albumTitle',
+          'deezerAlbumId',
+          'itunesCollectionId'
+        ]) &&
+        media.keys().hasAll(['type', 'title', 'creator', 'coverSeed']) &&
+        media.type is string && media.type in ['book', 'music', 'movie', 'tv'] &&
+        media.title is string && media.title.size() >= 1 && media.title.size() <= 200 &&
+        media.creator is string && media.creator.size() <= 200 &&
+        (!('year' in media) ||
+          media.year == null ||
+          (media.year is number && media.year >= -5000 && media.year <= 3000)) &&
+        (!('rating' in media) ||
+          media.rating == null ||
+          (media.rating is number && media.rating >= 0.5 && media.rating <= 5.0)) &&
+        media.coverSeed is number &&
+        (!('coverUrl' in media) ||
+          media.coverUrl == null ||
+          isValidImageUrlOrEmpty(media.coverUrl, 300000)) &&
+        (!('isSong' in media) || media.isSong is bool) &&
+        (!('albumTitle' in media) ||
+          media.albumTitle == null ||
+          (media.albumTitle is string && media.albumTitle.size() <= 200)) &&
+        (!('deezerAlbumId' in media) ||
+          media.deezerAlbumId == null ||
+          (media.deezerAlbumId is number && media.deezerAlbumId >= 0)) &&
+        (!('itunesCollectionId' in media) ||
+          media.itunesCollectionId == null ||
+          (media.itunesCollectionId is number && media.itunesCollectionId >= 0));
+    }
+
+    function isValidPost(data, postId) {
+      return hasOnlyAllowedFields([
+          'id',
+          'authorUid',
+          'kind',
+          'mediaFocus',
+          'text',
+          'attachedMedia',
+          'linkedMedia',
+          'likedBy',
+          'commentCount',
+          'createdAt'
+        ]) &&
+        hasRequiredFields([
+          'id',
+          'authorUid',
+          'kind',
+          'mediaFocus',
+          'text',
+          'likedBy',
+          'commentCount',
+          'createdAt'
+        ]) &&
+        data.id is string && data.id == postId && data.id.size() >= 1 && data.id.size() <= 128 &&
+        data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128 &&
+        data.kind is string && data.kind in ['post', 'rec_request'] &&
+        data.mediaFocus is string && data.mediaFocus in ['any', 'book', 'music', 'movie', 'tv'] &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 1500 &&
+        (!('attachedMedia' in data) ||
+          data.attachedMedia == null ||
+          isValidAttachedMedia(data.attachedMedia)) &&
+        (!('linkedMedia' in data) ||
+          data.linkedMedia == null ||
+          (data.linkedMedia is list &&
+            data.linkedMedia.size() <= 4 &&
+            (data.linkedMedia.size() < 1 || isValidAttachedMedia(data.linkedMedia[0])) &&
+            (data.linkedMedia.size() < 2 || isValidAttachedMedia(data.linkedMedia[1])) &&
+            (data.linkedMedia.size() < 3 || isValidAttachedMedia(data.linkedMedia[2])) &&
+            (data.linkedMedia.size() < 4 || isValidAttachedMedia(data.linkedMedia[3])))) &&
+        data.likedBy is list && data.likedBy.size() <= 5000 &&
+        data.commentCount is number && data.commentCount >= 0 && data.commentCount <= 100000 &&
+        ((data.createdAt is number && data.createdAt >= 0) || data.createdAt is timestamp);
+    }
+
+    function isValidComment(data, postId, commentId) {
+      return hasOnlyAllowedFields([
+          'id',
+          'postId',
+          'authorUid',
+          'text',
+          'createdAt'
+        ]) &&
+        hasRequiredFields([
+          'id',
+          'postId',
+          'authorUid',
+          'text',
+          'createdAt'
+        ]) &&
+        data.id is string && data.id == commentId && data.id.size() >= 1 && data.id.size() <= 128 &&
+        data.postId is string && data.postId == postId && data.postId.size() >= 1 && data.postId.size() <= 128 &&
+        data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128 &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 1000 &&
+        ((data.createdAt is number && data.createdAt >= 0) || data.createdAt is timestamp);
+    }
+
+    function isValidNotification(data, notifId) {
+      return hasOnlyAllowedFields([
+          'id',
+          'toUid',
+          'fromUid',
+          'type',
+          'postId',
+          'postExcerpt',
+          'commentText',
+          'read',
+          'createdAt'
+        ]) &&
+        hasRequiredFields([
+          'id',
+          'toUid',
+          'fromUid',
+          'type',
+          'postId',
+          'postExcerpt',
+          'read',
+          'createdAt'
+        ]) &&
+        data.id is string && data.id == notifId && data.id.size() >= 1 && data.id.size() <= 128 &&
+        data.toUid is string && data.toUid.size() >= 1 && data.toUid.size() <= 128 &&
+        data.fromUid is string && data.fromUid.size() >= 1 && data.fromUid.size() <= 128 &&
+        data.toUid != data.fromUid &&
+        data.type is string && data.type in ['like', 'comment'] &&
+        data.postId is string && data.postId.size() >= 1 && data.postId.size() <= 128 &&
+        data.postExcerpt is string && data.postExcerpt.size() <= 160 &&
+        (!('commentText' in data) ||
+          data.commentText == null ||
+          (data.commentText is string && data.commentText.size() <= 300)) &&
+        data.read is bool &&
+        ((data.createdAt is number && data.createdAt >= 0) || data.createdAt is timestamp);
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -278,6 +654,102 @@ service cloud.firestore {
         isValidUsernameReservation(request.resource.data);
       allow update: if false;
       allow delete: if isAuthenticated() && resource.data.uid == request.auth.uid;
+    }
+
+    // Mutual friendships and private friend requests keyed by canonical sorted pairId
+    match /friendships/{pairId} {
+      allow get: if (resource != null &&
+          (resource.data.status == 'accepted' ||
+            (isAuthenticated() && request.auth.uid in resource.data.users))) ||
+        (resource == null &&
+          isAuthenticated() &&
+          isPairParticipant(pairId, request.auth.uid));
+      allow list: if resource.data.status == 'accepted' ||
+        (isAuthenticated() && request.auth.uid in resource.data.users);
+      allow create: if isAuthenticated() &&
+        isValidFriendship(request.resource.data, pairId) &&
+        request.resource.data.requesterUid == request.auth.uid &&
+        request.resource.data.status == 'pending';
+      allow update: if isAuthenticated() &&
+        resource.data.status == 'pending' &&
+        resource.data.recipientUid == request.auth.uid &&
+        request.resource.data.status == 'accepted' &&
+        areImmutableFieldsUnchanged(['users', 'requesterUid', 'recipientUid', 'createdAt']) &&
+        isValidFriendship(request.resource.data, pairId);
+      allow delete: if isAuthenticated() && request.auth.uid in resource.data.users;
+    }
+
+    // Friend-to-friend media recommendations (private to sender and recipient)
+    match /recommendations/{recId} {
+      allow read: if isAuthenticated() &&
+        (resource.data.toUid == request.auth.uid || resource.data.fromUid == request.auth.uid);
+      allow create: if isAuthenticated() &&
+        request.resource.data.fromUid == request.auth.uid &&
+        request.resource.data.toUid != request.auth.uid &&
+        request.resource.data.read == false &&
+        isValidRecommendation(request.resource.data, recId) &&
+        areFriends(request.auth.uid, request.resource.data.toUid);
+      allow update: if isAuthenticated() &&
+        resource.data.toUid == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']) &&
+        request.resource.data.read is bool &&
+        isValidRecommendation(request.resource.data, recId);
+      allow delete: if isAuthenticated() &&
+        (resource.data.toUid == request.auth.uid || resource.data.fromUid == request.auth.uid);
+    }
+
+    // General community feed posts (explicitly public-readable; no PII allowed)
+    match /posts/{postId} {
+      allow read: if true;
+      allow create: if isAuthenticated() &&
+        isValidPost(request.resource.data, postId) &&
+        request.resource.data.authorUid == request.auth.uid &&
+        request.resource.data.likedBy.size() == 0 &&
+        request.resource.data.commentCount == 0;
+      allow update: if isAuthenticated() &&
+        isValidPost(request.resource.data, postId) &&
+        (
+          (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likedBy']) &&
+            isValidSelfLikeToggle(resource.data.likedBy, request.resource.data.likedBy, request.auth.uid)) ||
+          (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['commentCount']) &&
+            request.resource.data.commentCount is number &&
+            (request.resource.data.commentCount == resource.data.commentCount + 1 ||
+              (resource.data.commentCount > 0 &&
+                request.resource.data.commentCount == resource.data.commentCount - 1)))
+        );
+      allow delete: if isAuthenticated() && resource.data.authorUid == request.auth.uid;
+
+      // Publicly readable comments on community feed posts
+      match /comments/{commentId} {
+        allow read: if true;
+        allow create: if isAuthenticated() &&
+          exists(/databases/$(database)/documents/posts/$(postId)) &&
+          isValidComment(request.resource.data, postId, commentId) &&
+          request.resource.data.authorUid == request.auth.uid;
+        allow update: if false;
+        allow delete: if isAuthenticated() &&
+          (resource.data.authorUid == request.auth.uid ||
+            (exists(/databases/$(database)/documents/posts/$(postId)) &&
+              get(/databases/$(database)/documents/posts/$(postId)).data.authorUid == request.auth.uid));
+      }
+    }
+
+    // Private activity notifications for post likes and comments
+    match /notifications/{notifId} {
+      allow read: if isAuthenticated() &&
+        (resource.data.toUid == request.auth.uid || resource.data.fromUid == request.auth.uid);
+      allow create: if isAuthenticated() &&
+        isValidNotification(request.resource.data, notifId) &&
+        request.resource.data.fromUid == request.auth.uid &&
+        request.resource.data.toUid != request.auth.uid &&
+        request.resource.data.read == false;
+      allow update: if isAuthenticated() &&
+        resource.data.toUid == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']) &&
+        request.resource.data.read is bool &&
+        isValidNotification(request.resource.data, notifId);
+      allow delete: if isAuthenticated() &&
+        (resource.data.toUid == request.auth.uid || resource.data.fromUid == request.auth.uid);
     }
 
     // Default deny on all other paths

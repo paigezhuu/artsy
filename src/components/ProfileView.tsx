@@ -25,6 +25,10 @@ import {
   Loader2,
   AlertCircle,
   UserX,
+  Users,
+  UserPlus,
+  UserCheck,
+  Clock,
 } from 'lucide-react';
 import {
   AlbumTrack,
@@ -38,10 +42,12 @@ import {
   parseSongShelfRef,
 } from '../types';
 import {
+  PublicProfileRecord,
   isHandleAvailable,
   normalizeHandle,
   validateHandleFormat,
 } from '../services/cloudService';
+import { FriendRelation } from './PeopleModal';
 import { exportArchiveToJson, parseImportedEntries } from '../utils/storage';
 import { MediaCover } from './MediaCover';
 import { StarRating } from './StarRating';
@@ -49,6 +55,8 @@ import { StarRating } from './StarRating';
 interface ProfileViewProps {
   profile: UserProfile;
   entries: MediaEntry[];
+  friendsList: PublicProfileRecord[];
+  friendRelation?: FriendRelation;
   scale: RatingScale;
   isOwner: boolean;
   isSignedIn: boolean;
@@ -56,6 +64,11 @@ interface ProfileViewProps {
   usesPasswordAuth: boolean;
   onBackToMine?: () => void;
   onOpenAuth: (mode?: 'signin' | 'signup') => void;
+  onOpenPeople?: (tab?: 'friends' | 'requests' | 'find') => void;
+  onSelectFriend?: (friend: PublicProfileRecord) => void;
+  onSendFriendRequest?: () => Promise<void>;
+  onAcceptFriendRequest?: () => Promise<void>;
+  onRemoveFriendship?: () => Promise<void>;
   onSignOut: () => void;
   onDeleteAccount: (password?: string) => Promise<string | null>;
   onCopyProfileLink: () => void;
@@ -105,6 +118,8 @@ function formatPossessive(name: string, noun: string): string {
 export const ProfileView: React.FC<ProfileViewProps> = ({
   profile,
   entries,
+  friendsList,
+  friendRelation = 'none',
   scale,
   isOwner,
   isSignedIn,
@@ -112,6 +127,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   usesPasswordAuth,
   onBackToMine,
   onOpenAuth,
+  onOpenPeople,
+  onSelectFriend,
+  onSendFriendRequest,
+  onAcceptFriendRequest,
+  onRemoveFriendship,
   onSignOut,
   onDeleteAccount,
   onCopyProfileLink,
@@ -121,6 +141,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onFetchAllCovers,
   onClearAll,
 }) => {
+  const [friendBusy, setFriendBusy] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draftName, setDraftName] = useState(profile.name);
   const [draftHandle, setDraftHandle] = useState(profile.handle);
@@ -570,13 +591,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </span>
                 <span>·</span>
                 <span>
+                  <strong>{friendsList.length}</strong>{' '}
+                  {friendsList.length === 1 ? 'friend' : 'friends'}
+                </span>
+                <span>·</span>
+                <span>
                   <strong>{stats.avg !== null ? formatRating(stats.avg, scale) : '—'}</strong> mean{' '}
                   {scale === 'ten' ? '/10' : '★'}
                 </span>
               </div>
             </div>
 
-            {isOwner && (
+            {isOwner ? (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
                 {isSignedIn ? (
                   <button type="button" className="icon-btn" onClick={onCopyProfileLink}>
@@ -604,6 +630,121 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     title="Sign out"
                   >
                     <LogOut size={14} /> Sign Out
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                {!isSignedIn ? (
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    onClick={() => onOpenAuth('signin')}
+                  >
+                    <UserPlus size={14} /> Sign in to Add Friend
+                  </button>
+                ) : friendRelation === 'friends' ? (
+                  <>
+                    <span
+                      className="icon-btn"
+                      style={{
+                        background: 'var(--accent-tv-soft)',
+                        color: 'var(--accent-tv)',
+                        borderColor: 'transparent',
+                        cursor: 'default',
+                      }}
+                    >
+                      <UserCheck size={14} /> Friends
+                    </span>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      disabled={friendBusy}
+                      onClick={async () => {
+                        if (!onRemoveFriendship) return;
+                        setFriendBusy(true);
+                        try {
+                          await onRemoveFriendship();
+                        } finally {
+                          setFriendBusy(false);
+                        }
+                      }}
+                    >
+                      {friendBusy ? <Loader2 size={13} className="spin" /> : 'Unfriend'}
+                    </button>
+                  </>
+                ) : friendRelation === 'outgoing' ? (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    disabled={friendBusy}
+                    onClick={async () => {
+                      if (!onRemoveFriendship) return;
+                      setFriendBusy(true);
+                      try {
+                        await onRemoveFriendship();
+                      } finally {
+                        setFriendBusy(false);
+                      }
+                    }}
+                    title="Click to cancel friend request"
+                  >
+                    {friendBusy ? <Loader2 size={13} className="spin" /> : <Clock size={14} />}
+                    Request Sent · Cancel
+                  </button>
+                ) : friendRelation === 'incoming' ? (
+                  <>
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      disabled={friendBusy}
+                      onClick={async () => {
+                        if (!onAcceptFriendRequest) return;
+                        setFriendBusy(true);
+                        try {
+                          await onAcceptFriendRequest();
+                        } finally {
+                          setFriendBusy(false);
+                        }
+                      }}
+                    >
+                      {friendBusy ? <Loader2 size={13} className="spin" /> : <Check size={14} />}
+                      Accept Friend Request
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      disabled={friendBusy}
+                      onClick={async () => {
+                        if (!onRemoveFriendship) return;
+                        setFriendBusy(true);
+                        try {
+                          await onRemoveFriendship();
+                        } finally {
+                          setFriendBusy(false);
+                        }
+                      }}
+                    >
+                      Decline
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    disabled={friendBusy}
+                    onClick={async () => {
+                      if (!onSendFriendRequest) return;
+                      setFriendBusy(true);
+                      try {
+                        await onSendFriendRequest();
+                      } finally {
+                        setFriendBusy(false);
+                      }
+                    }}
+                  >
+                    {friendBusy ? <Loader2 size={13} className="spin" /> : <UserPlus size={14} />}
+                    Add Friend
                   </button>
                 )}
               </div>
@@ -780,8 +921,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </h3>
             <p style={{ margin: '3px 0 0', fontSize: '0.8rem', color: 'var(--ink-muted)' }}>
               {editingShelf
-                ? 'Pin books, albums, movies, TV shows — or specific songs from any album — and arrange them.'
-                : 'Hand-picked titles and favorite songs pinned to this profile.'}
+                ? 'Pin your favorites to your shelf for others to see.'
+                : 'Hand-picked favorites.'}
             </p>
           </div>
 
@@ -1237,6 +1378,83 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               </div>
             ))}
           </div>
+        </section>
+      )}
+
+      {/* Friends Section ("[User]'s Friends") */}
+      {(friendsList.length > 0 || (isOwner && isSignedIn)) && (
+        <section className="panel-card" style={{ marginBottom: 20 }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              marginBottom: 14,
+            }}
+          >
+            <h3 className="panel-title" style={{ margin: 0 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                <Users size={16} /> {formatPossessive(profile.name, 'Friends')} ({friendsList.length})
+              </span>
+            </h3>
+
+            {isOwner && isSignedIn && onOpenPeople && (
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => onOpenPeople('find')}
+              >
+                <UserPlus size={13} /> Find Friends
+              </button>
+            )}
+          </div>
+
+          {friendsList.length > 0 ? (
+            <div className="friends-chip-strip">
+              {friendsList.map((friend) => {
+                const fInitials = (friend.name || 'C')
+                  .split(' ')
+                  .map((w) => w[0])
+                  .join('')
+                  .slice(0, 2)
+                  .toUpperCase();
+                return (
+                  <button
+                    key={friend.uid}
+                    type="button"
+                    className="friend-chip"
+                    onClick={() => onSelectFriend?.(friend)}
+                  >
+                    <span
+                      className="profile-avatar-sm"
+                      style={{ backgroundColor: friend.avatarColor }}
+                    >
+                      {friend.avatarUrl ? (
+                        <img src={friend.avatarUrl} alt={friend.name} />
+                      ) : (
+                        fInitials
+                      )}
+                    </span>
+                    <span style={{ fontWeight: 500 }}>{friend.name}</span>
+                    <span
+                      style={{
+                        fontFamily: 'var(--font-mono)',
+                        fontSize: '0.72rem',
+                        color: 'var(--ink-muted)',
+                      }}
+                    >
+                      @{friend.handle}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div style={{ fontSize: '0.85rem', color: 'var(--ink-muted)' }}>
+              No friends yet — search by @username to send a friend request.
+            </div>
+          )}
         </section>
       )}
 

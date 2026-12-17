@@ -23,11 +23,13 @@ import {
   formatRating,
 } from '../types';
 import { fetchTracklistForRelease, searchMediaOnline } from '../services/lookupService';
+import { RecommendationRecord } from '../services/cloudService';
 import { MediaCover } from './MediaCover';
 import { StarRating } from './StarRating';
 
 interface EntryModalProps {
   initialEntry?: MediaEntry | null;
+  prefillRec?: RecommendationRecord | null;
   defaultType?: MediaType;
   scale: RatingScale;
   onClose: () => void;
@@ -43,6 +45,7 @@ const MEDIUMS: { type: MediaType; label: string; icon: React.ReactNode }[] = [
 
 export const EntryModal: React.FC<EntryModalProps> = ({
   initialEntry,
+  prefillRec,
   defaultType = 'book',
   scale,
   onClose,
@@ -50,25 +53,65 @@ export const EntryModal: React.FC<EntryModalProps> = ({
 }) => {
   const isEditing = Boolean(initialEntry);
 
-  const [type, setType] = useState<MediaType>(initialEntry?.type || defaultType);
-  const [title, setTitle] = useState(initialEntry?.title || '');
-  const [creator, setCreator] = useState(initialEntry?.creator || '');
-  const [year, setYear] = useState<number | null>(initialEntry?.year ?? null);
+  const [type, setType] = useState<MediaType>(
+    initialEntry?.type || prefillRec?.mediaType || defaultType
+  );
+  const [title, setTitle] = useState(
+    initialEntry?.title ||
+      (prefillRec ? (prefillRec.isSong && prefillRec.albumTitle ? prefillRec.albumTitle : prefillRec.title) : '')
+  );
+  const [creator, setCreator] = useState(
+    initialEntry?.creator || prefillRec?.creator || ''
+  );
+  const [year, setYear] = useState<number | null>(
+    initialEntry?.year ?? prefillRec?.year ?? null
+  );
   const [rating, setRating] = useState<number | null>(initialEntry?.rating ?? null);
   const [favorite, setFavorite] = useState(initialEntry?.favorite || false);
-  const [coverUrl, setCoverUrl] = useState(initialEntry?.coverUrl || '');
+  const [coverUrl, setCoverUrl] = useState(
+    initialEntry?.coverUrl || prefillRec?.coverUrl || ''
+  );
   const [notes, setNotes] = useState(initialEntry?.notes || '');
   const [subtitleMeta, setSubtitleMeta] = useState(initialEntry?.subtitleMeta || '');
 
   // Music release tracklist (auto-populated from search)
   const [tracks, setTracks] = useState<AlbumTrack[]>(initialEntry?.tracks || []);
   const [deezerAlbumId, setDeezerAlbumId] = useState<number | undefined>(
-    initialEntry?.deezerAlbumId
+    initialEntry?.deezerAlbumId ?? prefillRec?.deezerAlbumId ?? undefined
   );
   const [itunesCollectionId, setItunesCollectionId] = useState<number | undefined>(
-    initialEntry?.itunesCollectionId
+    initialEntry?.itunesCollectionId ?? prefillRec?.itunesCollectionId ?? undefined
   );
   const [fetchingTracks, setFetchingTracks] = useState(false);
+
+  // Auto-load tracklist when pre-filling from a music/song recommendation
+  useEffect(() => {
+    if (!prefillRec || prefillRec.mediaType !== 'music' || initialEntry) return;
+    let active = true;
+    const albumName = prefillRec.isSong && prefillRec.albumTitle ? prefillRec.albumTitle : prefillRec.title;
+    setFetchingTracks(true);
+    fetchTracklistForRelease({
+      title: albumName,
+      creator: prefillRec.creator,
+      deezerAlbumId: prefillRec.deezerAlbumId ?? undefined,
+      itunesCollectionId: prefillRec.itunesCollectionId ?? undefined,
+    })
+      .then((details) => {
+        if (!active) return;
+        setTracks(details.tracks);
+        if (details.year && !prefillRec.year) setYear(details.year);
+        if (details.coverUrl && !prefillRec.coverUrl) setCoverUrl(details.coverUrl);
+        if (details.deezerAlbumId) setDeezerAlbumId(details.deezerAlbumId);
+        if (details.itunesCollectionId) setItunesCollectionId(details.itunesCollectionId);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setFetchingTracks(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [prefillRec, initialEntry]);
 
   // Search state
   const [lookupQuery, setLookupQuery] = useState('');
@@ -557,6 +600,7 @@ export const EntryModal: React.FC<EntryModalProps> = ({
                       >
                         <Heart size={13} fill={track.favorite ? 'currentColor' : 'none'} />
                       </button>
+                      <span />
                       <span />
                     </div>
                   ))}

@@ -8,6 +8,7 @@ import {
   Sparkles,
   Loader2,
   Image as ImageIcon,
+  Send,
 } from 'lucide-react';
 import {
   AlbumTrack,
@@ -21,6 +22,7 @@ import {
   fetchTracklistForRelease,
   resolveCoverForEntry,
 } from '../services/lookupService';
+import { RecommendationPayload } from '../services/cloudService';
 import { MediaCover } from './MediaCover';
 import { StarRating } from './StarRating';
 
@@ -32,6 +34,7 @@ interface EntryDrawerProps {
   onUpdate: (updated: MediaEntry) => void;
   onEditFull: (entry: MediaEntry) => void;
   onDelete: (id: string) => void;
+  onRecommend?: (payload: RecommendationPayload) => void;
 }
 
 export const EntryDrawer: React.FC<EntryDrawerProps> = ({
@@ -42,6 +45,7 @@ export const EntryDrawer: React.FC<EntryDrawerProps> = ({
   onUpdate,
   onEditFull,
   onDelete,
+  onRecommend,
 }) => {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [newTrackTitle, setNewTrackTitle] = useState('');
@@ -181,6 +185,29 @@ export const EntryDrawer: React.FC<EntryDrawerProps> = ({
         <div className="drawer-header">
           <span className={`medium-tag ${entry.type}`}>{meta.label}</span>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {onRecommend && (
+              <button
+                type="button"
+                className="icon-btn"
+                title="Recommend to a friend"
+                onClick={() =>
+                  onRecommend({
+                    mediaType: entry.type,
+                    isSong: false,
+                    title: entry.title,
+                    creator: entry.creator,
+                    year: entry.year,
+                    coverUrl: entry.coverUrl || null,
+                    coverSeed: entry.coverSeed,
+                    deezerAlbumId: entry.deezerAlbumId ?? null,
+                    itunesCollectionId: entry.itunesCollectionId ?? null,
+                  })
+                }
+              >
+                <Send size={13} />
+                Recommend
+              </button>
+            )}
             {!readOnly ? (
               <button
                 type="button"
@@ -424,6 +451,33 @@ export const EntryDrawer: React.FC<EntryDrawerProps> = ({
                             : (val) => handleUpdateTrack(track.id, { rating: val })
                         }
                       />
+
+                      {onRecommend ? (
+                        <button
+                          type="button"
+                          className="track-icon-btn"
+                          title={`Recommend "${track.title}" to a friend`}
+                          aria-label={`Recommend ${track.title}`}
+                          onClick={() =>
+                            onRecommend({
+                              mediaType: 'music',
+                              isSong: true,
+                              title: track.title,
+                              creator: entry.creator,
+                              albumTitle: entry.title,
+                              year: entry.year,
+                              coverUrl: entry.coverUrl || null,
+                              coverSeed: entry.coverSeed,
+                              deezerAlbumId: entry.deezerAlbumId ?? null,
+                              itunesCollectionId: entry.itunesCollectionId ?? null,
+                            })
+                          }
+                        >
+                          <Send size={12} />
+                        </button>
+                      ) : (
+                        <span />
+                      )}
 
                       {!readOnly ? (
                         <>

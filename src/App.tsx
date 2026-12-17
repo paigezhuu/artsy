@@ -21,23 +21,48 @@ import {
   Loader2,
   Users,
   Cloud,
+  Bell,
+  ArrowLeft,
+  Sparkles,
+  Library,
 } from 'lucide-react';
 import { auth, googleProvider } from './lib/firebase';
 import {
+  ActivityNotificationRecord,
+  AttachedPostMedia,
+  FeedPostRecord,
+  FriendshipRecord,
   PublicProfileRecord,
+  RecommendationPayload,
+  RecommendationRecord,
+  acceptFriendRequest,
+  deleteActivityNotification,
   deleteAllCloudUserData,
   deleteCloudEntry,
+  deleteRecommendation,
   ensureUsernameReserved,
+  fetchProfilesByUids,
   fetchPublicEntries,
+  fetchPublicFriendsForUser,
   fetchPublicProfileByHandle,
   getCloudProfile,
+  markActivityNotificationsRead,
+  markRecommendationsRead,
   pickAvailableHandle,
+  removeFriendshipOrRequest,
   replaceCloudEntries,
   saveCloudEntry,
   saveCloudProfile,
   saveCloudProfileWithUniqueHandle,
+  sendFriendRequest,
+  sendRecommendation,
+  subscribeToActivityNotifications,
   subscribeToCloudEntries,
   subscribeToCloudProfile,
+  subscribeToFeedPosts,
+  subscribeToIncomingRecommendations,
+  subscribeToMyFriendships,
+  togglePostLike,
 } from './services/cloudService';
 import {
   MEDIA_META,
@@ -68,7 +93,10 @@ import { ProfileView } from './components/ProfileView';
 import { EntryDrawer } from './components/EntryDrawer';
 import { EntryModal } from './components/EntryModal';
 import { AuthModal } from './components/AuthModal';
-import { PeopleModal } from './components/PeopleModal';
+import { PeopleModal, FriendRelation } from './components/PeopleModal';
+import { RecommendModal } from './components/RecommendModal';
+import { NotificationsModal } from './components/NotificationsModal';
+import { FeedView } from './components/FeedView';
 
 type CategoryFilter = 'all' | MediaType;
 
@@ -92,11 +120,30 @@ export default function App() {
   // Viewing another user's public profile
   const [viewedProfile, setViewedProfile] = useState<PublicProfileRecord | null>(null);
   const [viewedEntries, setViewedEntries] = useState<MediaEntry[]>([]);
+  const [viewedFriends, setViewedFriends] = useState<PublicProfileRecord[]>([]);
   const [loadingPublicProfile, setLoadingPublicProfile] = useState(false);
+
+  // Friends, Friend Requests, Recommendations & Community Feed (real-time synced from Firestore)
+  const [friendships, setFriendships] = useState<FriendshipRecord[]>([]);
+  const [recommendations, setRecommendations] = useState<RecommendationRecord[]>([]);
+  const [feedPosts, setFeedPosts] = useState<FeedPostRecord[]>([]);
+  const [activityNotifications, setActivityNotifications] = useState<
+    ActivityNotificationRecord[]
+  >([]);
+  const [highlightedPostId, setHighlightedPostId] = useState<string | null>(null);
+  const [friendProfiles, setFriendProfiles] = useState<Map<string, PublicProfileRecord>>(
+    () => new Map()
+  );
+  const [peopleInitialTab, setPeopleInitialTab] = useState<
+    'friends' | 'requests' | 'find' | undefined
+  >(undefined);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [recommendTarget, setRecommendTarget] = useState<RecommendationPayload | null>(null);
+  const [prefillRec, setPrefillRec] = useState<RecommendationRecord | null>(null);
 
   // Filters & navigation
   const [category, setCategory] = useState<CategoryFilter>('all');
-  const [viewMode, setViewMode] = useState<ViewMode>('grid');
+  const [viewMode, setViewMode] = useState<ViewMode>('feed');
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [minRating, setMinRating] = useState<number>(0);
   const [sortBy, setSortBy] = useState<SortOption>('recent');
@@ -144,16 +191,36 @@ export default function App() {
     saveRatingScale(scale);
   }, [scale]);
 
+  // Subscribe to the public Community Feed (visible to everyone, signed in or out)
+  useEffect(() => {
+    const unsub = subscribeToFeedPosts(
+      (posts) => {
+        setFeedPosts(posts);
+      },
+      (err) => console.error('Feed sync error:', err)
+    );
+    return () => unsub();
+  }, []);
+
   // Listen to Firebase Auth state & sync with Firestore
   useEffect(() => {
     let unsubProfile: (() => void) | null = null;
     let unsubEntries: (() => void) | null = null;
+    let unsubFriends: (() => void) | null = null;
+    let unsubRecs: (() => void) | null = null;
+    let unsubActivity: (() => void) | null = null;
 
     const unsubAuth = onAuthStateChanged(auth, async (user) => {
       unsubProfile?.();
       unsubEntries?.();
+      unsubFriends?.();
+      unsubRecs?.();
+      unsubActivity?.();
       unsubProfile = null;
       unsubEntries = null;
+      unsubFriends = null;
+      unsubRecs = null;
+      unsubActivity = null;
 
       setAuthUser(user);
       setAuthReady(true);
@@ -161,6 +228,9 @@ export default function App() {
       if (!user) {
         setEntries(loadEntries());
         setProfile(loadProfile());
+        setFriendships([]);
+        setRecommendations([]);
+        setActivityNotifications([]);
         return;
       }
 
@@ -227,6 +297,30 @@ export default function App() {
           },
           (err) => console.error('Entries sync error:', err)
         );
+
+        unsubFriends = subscribeToMyFriendships(
+          user.uid,
+          (records) => {
+            setFriendships(records);
+          },
+          (err) => console.error('Friendships sync error:', err)
+        );
+
+        unsubRecs = subscribeToIncomingRecommendations(
+          user.uid,
+          (recs) => {
+            setRecommendations(recs);
+          },
+          (err) => console.error('Recommendations sync error:', err)
+        );
+
+        unsubActivity = subscribeToActivityNotifications(
+          user.uid,
+          (items) => {
+            setActivityNotifications(items);
+          },
+          (err) => console.error('Activity notifications sync error:', err)
+        );
       } catch (err) {
         console.error('Cloud initialization error:', err);
         showToast('Could not connect to cloud sync — please refresh');
@@ -237,8 +331,175 @@ export default function App() {
       unsubAuth();
       unsubProfile?.();
       unsubEntries?.();
+      unsubFriends?.();
+      unsubRecs?.();
+      unsubActivity?.();
     };
   }, [showToast]);
+
+  const fetchedProfileUidsRef = useRef<Set<string>>(new Set());
+
+  const ensureProfiles = useCallback((uids: string[]) => {
+    const missing = Array.from(
+      new Set(uids.filter((u) => u && !fetchedProfileUidsRef.current.has(u)))
+    );
+    if (missing.length === 0) return;
+    missing.forEach((u) => fetchedProfileUidsRef.current.add(u));
+    fetchProfilesByUids(missing)
+      .then((fetched) => {
+        if (fetched.size === 0) return;
+        setFriendProfiles((prev) => {
+          const next = new Map(prev);
+          fetched.forEach((val, key) => next.set(key, val));
+          return next;
+        });
+      })
+      .catch(() => {
+        missing.forEach((u) => fetchedProfileUidsRef.current.delete(u));
+      });
+  }, []);
+
+  // Hydrate public profile info for friends, recommendation senders, feed post authors & notification actors
+  useEffect(() => {
+    const uids: string[] = [];
+    if (authUser) {
+      friendships.forEach((f) => {
+        const other = f.users.find((u) => u !== authUser.uid);
+        if (other) uids.push(other);
+      });
+      recommendations.forEach((r) => {
+        if (r.fromUid) uids.push(r.fromUid);
+      });
+      activityNotifications.forEach((a) => {
+        if (a.fromUid) uids.push(a.fromUid);
+      });
+    }
+    feedPosts.forEach((p) => {
+      if (p.authorUid) uids.push(p.authorUid);
+    });
+    if (uids.length > 0) {
+      ensureProfiles(uids);
+    }
+  }, [authUser, friendships, recommendations, activityNotifications, feedPosts, ensureProfiles]);
+
+  // Always include the signed-in user's latest live profile in the lookup map
+  const allProfilesMap = useMemo(() => {
+    if (!authUser) return friendProfiles;
+    const next = new Map(friendProfiles);
+    next.set(authUser.uid, {
+      uid: authUser.uid,
+      name: profile.name,
+      handle: profile.handle,
+      bio: profile.bio,
+      avatarUrl: profile.avatarUrl,
+      avatarColor: profile.avatarColor,
+      shelfIds: profile.shelfIds ?? [],
+      entryCount: entries.length,
+    });
+    return next;
+  }, [friendProfiles, authUser, profile, entries.length]);
+
+  const incomingRequests = useMemo(
+    () =>
+      authUser
+        ? friendships.filter(
+            (f) => f.status === 'pending' && f.recipientUid === authUser.uid
+          )
+        : [],
+    [friendships, authUser]
+  );
+
+  const unreadRecommendationIds = useMemo(
+    () => recommendations.filter((r) => !r.read).map((r) => r.id),
+    [recommendations]
+  );
+
+  const unreadActivityIds = useMemo(
+    () => activityNotifications.filter((a) => !a.read).map((a) => a.id),
+    [activityNotifications]
+  );
+
+  const totalNotificationCount =
+    incomingRequests.length +
+    unreadRecommendationIds.length +
+    unreadActivityIds.length;
+
+  const friendUidSet = useMemo(() => {
+    const set = new Set<string>();
+    if (!authUser) return set;
+    for (const f of friendships) {
+      if (f.status === 'accepted') {
+        const other = f.users.find((u) => u !== authUser.uid);
+        if (other) set.add(other);
+      }
+    }
+    return set;
+  }, [friendships, authUser]);
+
+  const myFriendsList = useMemo(() => {
+    if (!authUser) return [];
+    return friendships
+      .filter((f) => f.status === 'accepted')
+      .map((f) => {
+        const otherUid = f.users.find((u) => u !== authUser.uid) || '';
+        return allProfilesMap.get(otherUid);
+      })
+      .filter((p): p is PublicProfileRecord => Boolean(p));
+  }, [friendships, allProfilesMap, authUser]);
+
+  const viewedRelation = useMemo<FriendRelation>(() => {
+    if (!authUser || !viewedProfile || viewedProfile.uid === authUser.uid) return 'none';
+    const match = friendships.find((f) => f.users.includes(viewedProfile.uid));
+    if (!match) return 'none';
+    if (match.status === 'accepted') return 'friends';
+    return match.requesterUid === authUser.uid ? 'outgoing' : 'incoming';
+  }, [authUser, viewedProfile, friendships]);
+
+  const handleSendFriendRequest = async (targetUid: string) => {
+    if (!authUser) {
+      setAuthModalMode('signin');
+      return;
+    }
+    try {
+      await sendFriendRequest(authUser.uid, targetUid);
+      showToast('Friend request sent');
+    } catch (err) {
+      console.error('Send friend request failed:', err);
+      showToast('Could not send friend request');
+    }
+  };
+
+  const handleAcceptFriendRequest = async (requesterUid: string) => {
+    if (!authUser) return;
+    try {
+      await acceptFriendRequest(authUser.uid, requesterUid);
+      showToast('Friend request accepted!');
+      if (viewedProfile && viewedProfile.uid === requesterUid) {
+        fetchPublicFriendsForUser(requesterUid)
+          .then(setViewedFriends)
+          .catch(() => {});
+      }
+    } catch (err) {
+      console.error('Accept friend request failed:', err);
+      showToast('Could not accept friend request');
+    }
+  };
+
+  const handleRemoveFriendship = async (otherUid: string, message?: string) => {
+    if (!authUser) return;
+    try {
+      await removeFriendshipOrRequest(authUser.uid, otherUid);
+      showToast(message || 'Updated friends list');
+      if (viewedProfile && viewedProfile.uid === otherUid) {
+        fetchPublicFriendsForUser(otherUid)
+          .then(setViewedFriends)
+          .catch(() => {});
+      }
+    } catch (err) {
+      console.error('Remove friendship failed:', err);
+      showToast('Could not update friendship');
+    }
+  };
 
   // Support opening a shared public profile URL (?u=handle)
   const openPublicProfile = useCallback(
@@ -246,15 +507,21 @@ export default function App() {
       if (authUser && record.uid === authUser.uid) {
         setViewedProfile(null);
         setViewedEntries([]);
+        setViewedFriends([]);
         setViewMode('profile');
         return;
       }
       setLoadingPublicProfile(true);
       setViewedProfile(record);
+      setViewedFriends([]);
       setViewMode('profile');
       try {
-        const pubEntries = await fetchPublicEntries(record.uid);
+        const [pubEntries, pubFriends] = await Promise.all([
+          fetchPublicEntries(record.uid),
+          fetchPublicFriendsForUser(record.uid).catch(() => []),
+        ]);
         setViewedEntries(pubEntries);
+        setViewedFriends(pubFriends);
       } catch {
         setViewedEntries([]);
         showToast('Could not load public ratings for this user');
@@ -376,17 +643,20 @@ export default function App() {
         !modalOpen &&
         !authModalMode &&
         !peopleOpen &&
+        !notificationsOpen &&
+        !recommendTarget &&
         !selectedId &&
         e.key.toLowerCase() === 'n'
       ) {
         e.preventDefault();
         setEditingEntry(null);
+        setPrefillRec(null);
         setModalOpen(true);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [modalOpen, authModalMode, peopleOpen, selectedId]);
+  }, [modalOpen, authModalMode, peopleOpen, notificationsOpen, recommendTarget, selectedId]);
 
   const isViewingOtherProfile = Boolean(viewedProfile && viewMode === 'profile');
 
@@ -599,7 +869,7 @@ export default function App() {
     await signOut(auth);
     setViewedProfile(null);
     setViewedEntries([]);
-    setViewMode('grid');
+    setViewMode('feed');
     showToast('Signed out');
   };
 
@@ -637,7 +907,7 @@ export default function App() {
       setProfile(DEFAULT_PROFILE);
       setViewedProfile(null);
       setViewedEntries([]);
-      setViewMode('grid');
+      setViewMode('feed');
       showToast('Your account has been permanently deleted');
       return null;
     } catch (err: any) {
@@ -653,6 +923,42 @@ export default function App() {
         default:
           return err?.message || 'Could not delete account right now. Please try again.';
       }
+    }
+  };
+
+  const handleAddAttachedFromFeed = (media: AttachedPostMedia) => {
+    setEditingEntry(null);
+    setPrefillRec({
+      id: `feed-attach-${Date.now()}`,
+      fromUid: '',
+      toUid: authUser?.uid || '',
+      mediaType: media.type,
+      isSong: Boolean(media.isSong),
+      title: media.title,
+      creator: media.creator,
+      albumTitle: media.albumTitle ?? null,
+      year: media.year,
+      coverUrl: media.coverUrl ?? null,
+      coverSeed: media.coverSeed,
+      deezerAlbumId: media.deezerAlbumId ?? null,
+      itunesCollectionId: media.itunesCollectionId ?? null,
+      note: '',
+      read: true,
+      createdAt: Date.now(),
+    });
+    setModalOpen(true);
+  };
+
+  const handleTogglePostLike = async (post: FeedPostRecord) => {
+    if (!authUser) {
+      setAuthModalMode('signin');
+      return;
+    }
+    try {
+      await togglePostLike(post, authUser.uid);
+    } catch (err) {
+      console.error('Toggle like failed:', err);
+      showToast('Could not update like');
     }
   };
 
@@ -683,17 +989,6 @@ export default function App() {
             ? 'Movies'
             : 'TV Shows';
 
-  const currentSubtitle =
-    category === 'all'
-      ? 'Books, albums, movies, and TV shows — all in one place.'
-      : category === 'book'
-        ? 'Books you’ve read and rated.'
-        : category === 'music'
-          ? 'Albums, EPs, and releases — with 5-star ratings for every song.'
-          : category === 'movie'
-            ? 'Films you’ve watched and rated.'
-            : 'TV series you’ve watched and rated.';
-
   const profileInitials = (profile.name || 'C')
     .split(' ')
     .map((w) => w[0])
@@ -713,7 +1008,7 @@ export default function App() {
               onClick={() => {
                 setCategory('all');
                 setViewedProfile(null);
-                setViewMode('grid');
+                setViewMode('feed');
                 resetFilters();
               }}
             >
@@ -725,7 +1020,11 @@ export default function App() {
               <input
                 ref={searchInputRef}
                 type="text"
-                placeholder="Search titles, creators, songs..."
+                placeholder={
+                  viewMode === 'feed'
+                    ? 'Search feed posts, people, titles...'
+                    : 'Search titles, creators, songs...'
+                }
                 value={search}
                 onChange={(e) => {
                   setSearch(e.target.value);
@@ -770,12 +1069,38 @@ export default function App() {
               <button
                 type="button"
                 className="icon-btn"
-                title="Search other Coda profiles"
-                onClick={() => setPeopleOpen(true)}
+                title="Friends & profile search"
+                onClick={() => {
+                  setPeopleInitialTab(undefined);
+                  setPeopleOpen(true);
+                }}
               >
                 <Users size={14} />
-                <span>Profiles</span>
+                <span>Friends</span>
               </button>
+
+              {authUser && (
+                <button
+                  type="button"
+                  className="icon-btn square bell-btn"
+                  title="Notifications"
+                  aria-label="Notifications"
+                  onClick={() => {
+                    setNotificationsOpen(true);
+                    if (unreadRecommendationIds.length > 0) {
+                      markRecommendationsRead(unreadRecommendationIds).catch(console.error);
+                    }
+                    if (unreadActivityIds.length > 0) {
+                      markActivityNotificationsRead(unreadActivityIds).catch(console.error);
+                    }
+                  }}
+                >
+                  <Bell size={15} />
+                  {totalNotificationCount > 0 && (
+                    <span className="bell-dot-badge">{totalNotificationCount}</span>
+                  )}
+                </button>
+              )}
 
               <button
                 type="button"
@@ -803,6 +1128,7 @@ export default function App() {
                 className="primary-btn"
                 onClick={() => {
                   setEditingEntry(null);
+                  setPrefillRec(null);
                   setModalOpen(true);
                 }}
               >
@@ -826,7 +1152,7 @@ export default function App() {
                   className={`profile-pill ${viewMode === 'profile' && !viewedProfile ? 'active' : ''}`}
                   onClick={() => {
                     if (viewMode === 'profile' && !viewedProfile) {
-                      setViewMode('grid');
+                      setViewMode('feed');
                     } else {
                       setViewedProfile(null);
                       setViewMode('profile');
@@ -850,71 +1176,114 @@ export default function App() {
             </div>
           </div>
 
-          {/* Category Tabs & View Switcher */}
+          {/* Navigation & Category Strip */}
           <div className="category-strip">
-            <nav className="category-tabs" aria-label="Media categories">
-              <button
-                type="button"
-                className={`category-tab ${viewMode !== 'profile' && category === 'all' ? 'active' : ''}`}
-                onClick={() => {
-                  setCategory('all');
-                  setViewedProfile(null);
-                  if (viewMode === 'profile') setViewMode('grid');
-                }}
-              >
-                <span>All</span>
-                <span className="tab-count">{counts.all}</span>
-              </button>
+            {viewMode === 'grid' || viewMode === 'table' ? (
+              <>
+                <nav className="category-tabs" aria-label="Shelf navigation and categories">
+                  <button
+                    type="button"
+                    className="category-tab feed-back-tab"
+                    onClick={() => {
+                      setViewedProfile(null);
+                      setViewMode('feed');
+                    }}
+                  >
+                    <ArrowLeft size={13} />
+                    <span>Feed</span>
+                  </button>
 
-              {(['book', 'music', 'movie', 'tv'] as MediaType[]).map((m) => (
+                  <span className="nav-strip-divider" aria-hidden="true" />
+
+                  <button
+                    type="button"
+                    className={`category-tab ${category === 'all' ? 'active' : ''}`}
+                    onClick={() => {
+                      setCategory('all');
+                      setViewedProfile(null);
+                    }}
+                  >
+                    <span>All</span>
+                    <span className="tab-count">{counts.all}</span>
+                  </button>
+
+                  {(['book', 'music', 'movie', 'tv'] as MediaType[]).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      className={`category-tab ${category === m ? 'active' : ''}`}
+                      onClick={() => {
+                        setCategory(m);
+                        setViewedProfile(null);
+                      }}
+                    >
+                      <span
+                        className="category-dot"
+                        style={{ backgroundColor: MEDIA_META[m].accentVar }}
+                      />
+                      <span>{MEDIA_META[m].plural}</span>
+                      <span className="tab-count">{counts[m]}</span>
+                    </button>
+                  ))}
+                </nav>
+
+                <div className="view-switcher" role="tablist" aria-label="Display mode">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === 'grid'}
+                    className={`view-btn ${viewMode === 'grid' ? 'active' : ''}`}
+                    onClick={() => {
+                      setViewedProfile(null);
+                      setViewMode('grid');
+                    }}
+                  >
+                    <LayoutGrid size={14} />
+                    <span>Shelf</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === 'table'}
+                    className={`view-btn ${viewMode === 'table' ? 'active' : ''}`}
+                    onClick={() => {
+                      setViewedProfile(null);
+                      setViewMode('table');
+                    }}
+                  >
+                    <List size={14} />
+                    <span>List</span>
+                  </button>
+                </div>
+              </>
+            ) : (
+              <nav className="category-tabs" aria-label="Primary sections">
                 <button
-                  key={m}
                   type="button"
-                  className={`category-tab ${viewMode !== 'profile' && category === m ? 'active' : ''}`}
+                  className={`category-tab ${viewMode === 'feed' ? 'active' : ''}`}
                   onClick={() => {
-                    setCategory(m);
                     setViewedProfile(null);
-                    if (viewMode === 'profile') setViewMode('grid');
+                    setViewMode('feed');
                   }}
                 >
-                  <span
-                    className="category-dot"
-                    style={{ backgroundColor: MEDIA_META[m].accentVar }}
-                  />
-                  <span>{MEDIA_META[m].plural}</span>
-                  <span className="tab-count">{counts[m]}</span>
+                  <Sparkles size={13} />
+                  <span>Feed</span>
                 </button>
-              ))}
-            </nav>
-
-            <div className="view-switcher" role="tablist" aria-label="Display mode">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={viewMode === 'grid'}
-                className={`view-btn ${viewMode === 'grid' ? 'active' : ''}`}
-                onClick={() => {
-                  setViewedProfile(null);
-                  setViewMode('grid');
-                }}
-              >
-                <LayoutGrid size={14} />
-                <span>Shelf</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={viewMode === 'table'}
-                className={`view-btn ${viewMode === 'table' ? 'active' : ''}`}
-                onClick={() => {
-                  setViewedProfile(null);
-                  setViewMode('table');
-                }}
-              >
-                <List size={14} />
-                <span>List</span>
-              </button>
-            </div>
+                <button
+                  type="button"
+                  className="category-tab"
+                  onClick={() => {
+                    setViewedProfile(null);
+                    setCategory('all');
+                    setViewMode('grid');
+                  }}
+                >
+                  <Library size={13} />
+                  <span>My Shelf</span>
+                  <span className="tab-count">{counts.all}</span>
+                </button>
+              </nav>
+            )}
           </div>
         </div>
       </header>
@@ -922,7 +1291,37 @@ export default function App() {
       {/* Main Content */}
       <main className="main-content">
         <div className="container">
-          {viewMode === 'profile' ? (
+          {viewMode === 'feed' ? (
+            <FeedView
+              posts={feedPosts}
+              entries={entries}
+              profile={profile}
+              profilesMap={allProfilesMap}
+              friendUids={friendUidSet}
+              currentUid={authUser?.uid}
+              scale={scale}
+              searchQuery={search}
+              highlightedPostId={highlightedPostId}
+              onClearHighlight={() => setHighlightedPostId(null)}
+              onEnsureProfiles={ensureProfiles}
+              onOpenShelf={(cat = 'all') => {
+                setCategory(cat);
+                setViewedProfile(null);
+                setViewMode('grid');
+              }}
+              onSelectEntry={(entry) => setSelectedId(entry.id)}
+              onOpenAddModal={() => {
+                setEditingEntry(null);
+                setPrefillRec(null);
+                setModalOpen(true);
+              }}
+              onAddAttachedToLibrary={handleAddAttachedFromFeed}
+              onSelectProfile={openPublicProfile}
+              onToggleLike={handleTogglePostLike}
+              onOpenAuth={(mode = 'signin') => setAuthModalMode(mode)}
+              onNotify={showToast}
+            />
+          ) : viewMode === 'profile' ? (
             loadingPublicProfile ? (
               <div
                 style={{
@@ -940,6 +1339,8 @@ export default function App() {
               <ProfileView
                 profile={viewedProfile || profile}
                 entries={viewedProfile ? viewedEntries : entries}
+                friendsList={viewedProfile ? viewedFriends : myFriendsList}
+                friendRelation={viewedRelation}
                 scale={scale}
                 isOwner={!viewedProfile}
                 isSignedIn={Boolean(authUser)}
@@ -948,12 +1349,41 @@ export default function App() {
                 onBackToMine={() => {
                   setViewedProfile(null);
                   setViewedEntries([]);
-                  setViewMode('grid');
+                  setViewedFriends([]);
+                  setViewMode('feed');
                   if (window.location.search) {
                     window.history.replaceState({}, '', window.location.pathname);
                   }
                 }}
                 onOpenAuth={(mode = 'signin') => setAuthModalMode(mode)}
+                onOpenPeople={(tab) => {
+                  setPeopleInitialTab(tab);
+                  setPeopleOpen(true);
+                }}
+                onSelectFriend={openPublicProfile}
+                onSendFriendRequest={
+                  viewedProfile
+                    ? () => handleSendFriendRequest(viewedProfile.uid)
+                    : undefined
+                }
+                onAcceptFriendRequest={
+                  viewedProfile
+                    ? () => handleAcceptFriendRequest(viewedProfile.uid)
+                    : undefined
+                }
+                onRemoveFriendship={
+                  viewedProfile
+                    ? () =>
+                        handleRemoveFriendship(
+                          viewedProfile.uid,
+                          viewedRelation === 'friends'
+                            ? `Removed @${viewedProfile.handle} from friends`
+                            : viewedRelation === 'outgoing'
+                              ? 'Friend request canceled'
+                              : 'Friend request declined'
+                        )
+                    : undefined
+                }
                 onSignOut={handleSignOut}
                 onDeleteAccount={handleDeleteAccount}
                 onCopyProfileLink={() =>
@@ -972,7 +1402,6 @@ export default function App() {
               <div className="section-header">
                 <div className="section-title-group">
                   <h1>{currentHeading}</h1>
-                  <p className="section-subtitle">{currentSubtitle}</p>
                 </div>
 
                 <div className="quick-metrics">
@@ -1099,9 +1528,17 @@ export default function App() {
           onEditFull={(entry) => {
             setSelectedId(null);
             setEditingEntry(entry);
+            setPrefillRec(null);
             setModalOpen(true);
           }}
           onDelete={handleDeleteEntry}
+          onRecommend={(payload) => {
+            if (!authUser) {
+              setAuthModalMode('signin');
+              return;
+            }
+            setRecommendTarget(payload);
+          }}
         />
       )}
 
@@ -1109,13 +1546,67 @@ export default function App() {
       {modalOpen && (
         <EntryModal
           initialEntry={editingEntry}
+          prefillRec={prefillRec}
           defaultType={category === 'all' ? 'book' : category}
           scale={scale}
           onClose={() => {
             setModalOpen(false);
             setEditingEntry(null);
+            setPrefillRec(null);
           }}
-          onSave={handleSaveEntry}
+          onSave={(saved) => {
+            setPrefillRec(null);
+            handleSaveEntry(saved);
+          }}
+        />
+      )}
+
+      {/* Recommend Media to a Friend Modal */}
+      {recommendTarget && authUser && (
+        <RecommendModal
+          item={recommendTarget}
+          friends={myFriendsList}
+          onClose={() => setRecommendTarget(null)}
+          onSend={async (friend, note) => {
+            await sendRecommendation(authUser.uid, friend.uid, recommendTarget, note);
+            showToast(`Recommended "${recommendTarget.title}" to @${friend.handle}`);
+          }}
+          onOpenFindFriends={() => {
+            setPeopleInitialTab('find');
+            setPeopleOpen(true);
+          }}
+        />
+      )}
+
+      {/* Notifications Bell Modal (Friend Requests + Recommendations + Feed Activity) */}
+      {notificationsOpen && authUser && (
+        <NotificationsModal
+          incomingRequests={incomingRequests}
+          recommendations={recommendations}
+          activityNotifications={activityNotifications}
+          profilesMap={allProfilesMap}
+          onClose={() => setNotificationsOpen(false)}
+          onSelectProfile={openPublicProfile}
+          onAcceptRequest={handleAcceptFriendRequest}
+          onDeclineRequest={(uid) =>
+            handleRemoveFriendship(uid, 'Friend request declined')
+          }
+          onAddRecommendedToLibrary={(rec) => {
+            setEditingEntry(null);
+            setPrefillRec(rec);
+            setModalOpen(true);
+          }}
+          onDismissRecommendation={async (recId) => {
+            await deleteRecommendation(recId);
+          }}
+          onDismissActivity={async (notifId) => {
+            await deleteActivityNotification(notifId);
+          }}
+          onOpenFeedPost={(postId) => {
+            setViewedProfile(null);
+            setViewMode('feed');
+            setHighlightedPostId(postId);
+          }}
         />
       )}
 
@@ -1135,12 +1626,19 @@ export default function App() {
         />
       )}
 
-      {/* Find Coda Profiles Modal */}
+      {/* Friends & People Hub Modal */}
       {peopleOpen && (
         <PeopleModal
           currentUid={authUser?.uid}
+          friendships={friendships}
+          friendProfiles={allProfilesMap}
+          initialTab={peopleInitialTab}
           onClose={() => setPeopleOpen(false)}
           onSelectProfile={openPublicProfile}
+          onSendRequest={handleSendFriendRequest}
+          onAcceptRequest={handleAcceptFriendRequest}
+          onRemoveFriendship={handleRemoveFriendship}
+          onRequireAuth={() => setAuthModalMode('signin')}
         />
       )}
 

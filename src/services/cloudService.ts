@@ -1,15 +1,19 @@
 import {
+  arrayRemove,
+  arrayUnion,
   collection,
   deleteDoc,
   doc,
   getDoc,
   getDocs,
+  increment,
   limit,
   onSnapshot,
   orderBy,
   query,
   runTransaction,
   setDoc,
+  updateDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
@@ -20,6 +24,98 @@ export interface PublicProfileRecord extends UserProfile {
   uid: string;
   entryCount?: number;
   updatedAt?: number;
+}
+
+export type FriendshipStatus = 'pending' | 'accepted';
+
+export interface FriendshipRecord {
+  id: string;
+  users: [string, string];
+  requesterUid: string;
+  recipientUid: string;
+  status: FriendshipStatus;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface RecommendationPayload {
+  mediaType: MediaEntry['type'];
+  isSong: boolean;
+  title: string;
+  creator: string;
+  albumTitle?: string | null;
+  year: number | null;
+  coverUrl?: string | null;
+  coverSeed: number;
+  deezerAlbumId?: number | null;
+  itunesCollectionId?: number | null;
+}
+
+export interface RecommendationRecord extends RecommendationPayload {
+  id: string;
+  fromUid: string;
+  toUid: string;
+  note: string;
+  read: boolean;
+  createdAt: number;
+}
+
+export type FeedPostKind = 'post' | 'rec_request';
+export type FeedMediaFocus = 'any' | MediaEntry['type'];
+
+export interface AttachedPostMedia {
+  type: MediaEntry['type'];
+  isSong?: boolean;
+  title: string;
+  creator: string;
+  albumTitle?: string | null;
+  year: number | null;
+  rating: number | null;
+  coverUrl?: string | null;
+  coverSeed: number;
+  deezerAlbumId?: number | null;
+  itunesCollectionId?: number | null;
+}
+
+export interface FeedPostRecord {
+  id: string;
+  authorUid: string;
+  kind: FeedPostKind;
+  mediaFocus: FeedMediaFocus;
+  text: string;
+  attachedMedia: AttachedPostMedia | null;
+  linkedMedia: AttachedPostMedia[];
+  likedBy: string[];
+  commentCount: number;
+  createdAt: number;
+}
+
+export interface PostCommentRecord {
+  id: string;
+  postId: string;
+  authorUid: string;
+  text: string;
+  createdAt: number;
+}
+
+export interface ActivityNotificationRecord {
+  id: string;
+  toUid: string;
+  fromUid: string;
+  type: 'like' | 'comment';
+  postId: string;
+  postExcerpt: string;
+  commentText?: string | null;
+  read: boolean;
+  createdAt: number;
+}
+
+export function makeFriendshipPairId(uidA: string, uidB: string): {
+  pairId: string;
+  users: [string, string];
+} {
+  const sorted: [string, string] = uidA < uidB ? [uidA, uidB] : [uidB, uidA];
+  return { pairId: `${sorted[0]}_${sorted[1]}`, users: sorted };
 }
 
 export const HANDLE_REGEX = /^[a-z0-9._-]{3,40}$/;
@@ -357,6 +453,76 @@ export async function deleteAllCloudUserData(uid: string, handle?: string): Prom
     }
   }
 
+  // 4. Delete all friendship / friend request documents involving this user
+  const friendshipsSnap = await getDocs(
+    query(collection(db, 'friendships'), where('users', 'array-contains', uid))
+  );
+  for (const fDoc of friendshipsSnap.docs) {
+    batch.delete(fDoc.ref);
+    opCount++;
+    if (opCount >= 400) {
+      await batch.commit();
+      batch = writeBatch(db);
+      opCount = 0;
+    }
+  }
+
+  // 5. Delete all sent and received recommendations involving this user
+  const [sentRecs, recvRecs] = await Promise.all([
+    getDocs(query(collection(db, 'recommendations'), where('fromUid', '==', uid))),
+    getDocs(query(collection(db, 'recommendations'), where('toUid', '==', uid))),
+  ]);
+  const seenRecIds = new Set<string>();
+  for (const rDoc of [...sentRecs.docs, ...recvRecs.docs]) {
+    if (seenRecIds.has(rDoc.id)) continue;
+    seenRecIds.add(rDoc.id);
+    batch.delete(rDoc.ref);
+    opCount++;
+    if (opCount >= 400) {
+      await batch.commit();
+      batch = writeBatch(db);
+      opCount = 0;
+    }
+  }
+
+  // 6. Delete user's community feed posts and activity notifications
+  const [myPosts, sentNotifs, recvNotifs] = await Promise.all([
+    getDocs(query(collection(db, 'posts'), where('authorUid', '==', uid))),
+    getDocs(query(collection(db, 'notifications'), where('fromUid', '==', uid))),
+    getDocs(query(collection(db, 'notifications'), where('toUid', '==', uid))),
+  ]);
+  for (const pDoc of myPosts.docs) {
+    const commentsSnap = await getDocs(collection(db, 'posts', pDoc.id, 'comments'));
+    for (const cDoc of commentsSnap.docs) {
+      batch.delete(cDoc.ref);
+      opCount++;
+      if (opCount >= 400) {
+        await batch.commit();
+        batch = writeBatch(db);
+        opCount = 0;
+      }
+    }
+    batch.delete(pDoc.ref);
+    opCount++;
+    if (opCount >= 400) {
+      await batch.commit();
+      batch = writeBatch(db);
+      opCount = 0;
+    }
+  }
+  const seenNotifIds = new Set<string>();
+  for (const nDoc of [...sentNotifs.docs, ...recvNotifs.docs]) {
+    if (seenNotifIds.has(nDoc.id)) continue;
+    seenNotifIds.add(nDoc.id);
+    batch.delete(nDoc.ref);
+    opCount++;
+    if (opCount >= 400) {
+      await batch.commit();
+      batch = writeBatch(db);
+      opCount = 0;
+    }
+  }
+
   if (opCount > 0) {
     await batch.commit();
   }
@@ -512,4 +678,527 @@ export async function fetchPublicEntries(uid: string): Promise<MediaEntry[]> {
     query(collection(db, 'users', uid, 'entries'), orderBy('addedAt', 'desc'))
   );
   return snap.docs.map((d) => docToEntry(d.id, d.data()));
+}
+
+// ============================================================================
+// FRIEND REQUESTS & MUTUAL FRIENDSHIPS
+// ============================================================================
+
+function docToFriendship(id: string, data: Record<string, any>): FriendshipRecord {
+  return {
+    id,
+    users: [String(data.users?.[0] || ''), String(data.users?.[1] || '')],
+    requesterUid: String(data.requesterUid || ''),
+    recipientUid: String(data.recipientUid || ''),
+    status: data.status === 'accepted' ? 'accepted' : 'pending',
+    createdAt: typeof data.createdAt === 'number' ? data.createdAt : Date.now(),
+    updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : Date.now(),
+  };
+}
+
+export function subscribeToMyFriendships(
+  uid: string,
+  onUpdate: (records: FriendshipRecord[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const q = query(collection(db, 'friendships'), where('users', 'array-contains', uid));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => docToFriendship(d.id, d.data()))
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      onUpdate(list);
+    },
+    (err) => onError?.(err)
+  );
+}
+
+export async function sendFriendRequest(
+  myUid: string,
+  targetUid: string
+): Promise<void> {
+  if (!myUid || !targetUid || myUid === targetUid) return;
+  const { pairId, users } = makeFriendshipPairId(myUid, targetUid);
+  const ref = doc(db, 'friendships', pairId);
+  const now = Date.now();
+
+  await runTransaction(db, async (tx) => {
+    const existing = await tx.get(ref);
+    if (existing.exists()) {
+      const data = existing.data();
+      // If the other person ALREADY sent us a pending request, accept it immediately!
+      if (data.status === 'pending' && data.recipientUid === myUid) {
+        tx.update(ref, { status: 'accepted', updatedAt: now });
+      }
+      return;
+    }
+
+    tx.set(ref, {
+      users,
+      requesterUid: myUid,
+      recipientUid: targetUid,
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+}
+
+export async function acceptFriendRequest(
+  myUid: string,
+  requesterUid: string
+): Promise<void> {
+  const { pairId } = makeFriendshipPairId(myUid, requesterUid);
+  const ref = doc(db, 'friendships', pairId);
+  const snap = await getDoc(ref);
+  if (!snap.exists()) return;
+  const data = snap.data();
+  if (data.status === 'pending' && data.recipientUid === myUid) {
+    await setDoc(ref, { ...data, status: 'accepted', updatedAt: Date.now() });
+  }
+}
+
+export async function removeFriendshipOrRequest(
+  myUid: string,
+  otherUid: string
+): Promise<void> {
+  const { pairId } = makeFriendshipPairId(myUid, otherUid);
+  await deleteDoc(doc(db, 'friendships', pairId));
+}
+
+export async function fetchProfilesByUids(
+  uids: string[]
+): Promise<Map<string, PublicProfileRecord>> {
+  const unique = Array.from(new Set(uids.filter(Boolean)));
+  const map = new Map<string, PublicProfileRecord>();
+  await Promise.all(
+    unique.map(async (uid) => {
+      try {
+        const prof = await getCloudProfile(uid);
+        if (prof) map.set(uid, prof);
+      } catch {
+        // ignore missing profile
+      }
+    })
+  );
+  return map;
+}
+
+export async function fetchPublicFriendsForUser(
+  uid: string
+): Promise<PublicProfileRecord[]> {
+  const snap = await getDocs(
+    query(
+      collection(db, 'friendships'),
+      where('users', 'array-contains', uid),
+      where('status', '==', 'accepted')
+    )
+  );
+  const otherUids = snap.docs
+    .map((d) => {
+      const users: string[] = d.data()?.users || [];
+      return users.find((u) => u !== uid) || '';
+    })
+    .filter(Boolean);
+  const profMap = await fetchProfilesByUids(otherUids);
+  return otherUids
+    .map((id) => profMap.get(id))
+    .filter((p): p is PublicProfileRecord => Boolean(p));
+}
+
+// ============================================================================
+// MEDIA RECOMMENDATIONS BETWEEN FRIENDS
+// ============================================================================
+
+function docToRecommendation(id: string, data: Record<string, any>): RecommendationRecord {
+  return {
+    id,
+    fromUid: String(data.fromUid || ''),
+    toUid: String(data.toUid || ''),
+    mediaType: data.mediaType,
+    isSong: Boolean(data.isSong),
+    title: String(data.title || 'Untitled'),
+    creator: String(data.creator || 'Unknown'),
+    albumTitle: typeof data.albumTitle === 'string' && data.albumTitle ? data.albumTitle : null,
+    year: typeof data.year === 'number' ? data.year : null,
+    coverUrl: typeof data.coverUrl === 'string' && data.coverUrl ? data.coverUrl : null,
+    coverSeed: typeof data.coverSeed === 'number' ? data.coverSeed : 17,
+    deezerAlbumId: typeof data.deezerAlbumId === 'number' ? data.deezerAlbumId : null,
+    itunesCollectionId:
+      typeof data.itunesCollectionId === 'number' ? data.itunesCollectionId : null,
+    note: typeof data.note === 'string' ? data.note : '',
+    read: Boolean(data.read),
+    createdAt: typeof data.createdAt === 'number' ? data.createdAt : Date.now(),
+  };
+}
+
+export function subscribeToIncomingRecommendations(
+  uid: string,
+  onUpdate: (recs: RecommendationRecord[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const q = query(collection(db, 'recommendations'), where('toUid', '==', uid));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => docToRecommendation(d.id, d.data()))
+        .sort((a, b) => b.createdAt - a.createdAt);
+      onUpdate(list);
+    },
+    (err) => onError?.(err)
+  );
+}
+
+export async function sendRecommendation(
+  fromUid: string,
+  toUid: string,
+  item: RecommendationPayload,
+  note: string
+): Promise<void> {
+  const recId = `rec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const payload: Record<string, unknown> = {
+    id: recId,
+    fromUid,
+    toUid,
+    mediaType: item.mediaType,
+    isSong: Boolean(item.isSong),
+    title: (item.title || 'Untitled').slice(0, 200),
+    creator: (item.creator || 'Unknown').slice(0, 200),
+    year: typeof item.year === 'number' ? item.year : null,
+    coverSeed: typeof item.coverSeed === 'number' ? item.coverSeed : 17,
+    note: (note || '').trim().slice(0, 1000),
+    read: false,
+    createdAt: Date.now(),
+  };
+
+  if (item.albumTitle) {
+    payload.albumTitle = item.albumTitle.slice(0, 200);
+  }
+  if (isSafeImageUrl(item.coverUrl || undefined)) {
+    payload.coverUrl = item.coverUrl!.slice(0, 300000);
+  }
+  if (typeof item.deezerAlbumId === 'number') {
+    payload.deezerAlbumId = item.deezerAlbumId;
+  }
+  if (typeof item.itunesCollectionId === 'number') {
+    payload.itunesCollectionId = item.itunesCollectionId;
+  }
+
+  await setDoc(doc(db, 'recommendations', recId), payload);
+}
+
+export async function markRecommendationsRead(recIds: string[]): Promise<void> {
+  if (recIds.length === 0) return;
+  const batch = writeBatch(db);
+  for (const id of recIds) {
+    batch.update(doc(db, 'recommendations', id), { read: true });
+  }
+  await batch.commit();
+}
+
+export async function deleteRecommendation(recId: string): Promise<void> {
+  await deleteDoc(doc(db, 'recommendations', recId));
+}
+
+// ============================================================================
+// COMMUNITY FEED POSTS, LIKES, COMMENTS & ACTIVITY NOTIFICATIONS
+// ============================================================================
+
+function parseAttachedMedia(raw: any): AttachedPostMedia | null {
+  if (!raw || typeof raw !== 'object') return null;
+  if (!['book', 'music', 'movie', 'tv'].includes(raw.type)) return null;
+  return {
+    type: raw.type,
+    isSong: Boolean(raw.isSong),
+    title: String(raw.title || ''),
+    creator: String(raw.creator || ''),
+    albumTitle:
+      typeof raw.albumTitle === 'string' && raw.albumTitle ? raw.albumTitle : null,
+    year: typeof raw.year === 'number' ? raw.year : null,
+    rating: typeof raw.rating === 'number' ? raw.rating : null,
+    coverUrl:
+      typeof raw.coverUrl === 'string' && raw.coverUrl ? raw.coverUrl : null,
+    coverSeed: typeof raw.coverSeed === 'number' ? raw.coverSeed : 17,
+    deezerAlbumId:
+      typeof raw.deezerAlbumId === 'number' ? raw.deezerAlbumId : null,
+    itunesCollectionId:
+      typeof raw.itunesCollectionId === 'number' ? raw.itunesCollectionId : null,
+  };
+}
+
+function sanitizeAttachedMedia(item: AttachedPostMedia): Record<string, unknown> {
+  const clean: Record<string, unknown> = {
+    type: item.type,
+    title: (item.title || 'Untitled').slice(0, 200),
+    creator: (item.creator || 'Unknown').slice(0, 200),
+    year: typeof item.year === 'number' ? item.year : null,
+    rating: typeof item.rating === 'number' ? item.rating : null,
+    coverSeed: typeof item.coverSeed === 'number' ? item.coverSeed : 17,
+  };
+  if (item.isSong) {
+    clean.isSong = true;
+  }
+  if (item.albumTitle) {
+    clean.albumTitle = item.albumTitle.slice(0, 200);
+  }
+  if (isSafeImageUrl(item.coverUrl || undefined)) {
+    clean.coverUrl = item.coverUrl!.slice(0, 300000);
+  }
+  if (typeof item.deezerAlbumId === 'number' && item.deezerAlbumId >= 0) {
+    clean.deezerAlbumId = item.deezerAlbumId;
+  }
+  if (typeof item.itunesCollectionId === 'number' && item.itunesCollectionId >= 0) {
+    clean.itunesCollectionId = item.itunesCollectionId;
+  }
+  return clean;
+}
+
+function docToFeedPost(id: string, data: Record<string, any>): FeedPostRecord {
+  const parsedList: AttachedPostMedia[] = Array.isArray(data.linkedMedia)
+    ? data.linkedMedia
+        .map(parseAttachedMedia)
+        .filter((x): x is AttachedPostMedia => Boolean(x))
+    : [];
+
+  const singleAttached = parseAttachedMedia(data.attachedMedia);
+  const linkedMedia =
+    parsedList.length > 0
+      ? parsedList
+      : singleAttached
+        ? [singleAttached]
+        : [];
+
+  return {
+    id,
+    authorUid: String(data.authorUid || ''),
+    kind: data.kind === 'rec_request' ? 'rec_request' : 'post',
+    mediaFocus: data.mediaFocus || 'any',
+    text: String(data.text || ''),
+    attachedMedia: linkedMedia[0] ?? null,
+    linkedMedia,
+    likedBy: Array.isArray(data.likedBy) ? data.likedBy.map(String) : [],
+    commentCount: typeof data.commentCount === 'number' ? data.commentCount : 0,
+    createdAt: typeof data.createdAt === 'number' ? data.createdAt : Date.now(),
+  };
+}
+
+function docToComment(id: string, data: Record<string, any>): PostCommentRecord {
+  return {
+    id,
+    postId: String(data.postId || ''),
+    authorUid: String(data.authorUid || ''),
+    text: String(data.text || ''),
+    createdAt: typeof data.createdAt === 'number' ? data.createdAt : Date.now(),
+  };
+}
+
+function docToActivityNotification(
+  id: string,
+  data: Record<string, any>
+): ActivityNotificationRecord {
+  return {
+    id,
+    toUid: String(data.toUid || ''),
+    fromUid: String(data.fromUid || ''),
+    type: data.type === 'comment' ? 'comment' : 'like',
+    postId: String(data.postId || ''),
+    postExcerpt: String(data.postExcerpt || ''),
+    commentText:
+      typeof data.commentText === 'string' && data.commentText ? data.commentText : null,
+    read: Boolean(data.read),
+    createdAt: typeof data.createdAt === 'number' ? data.createdAt : Date.now(),
+  };
+}
+
+export function subscribeToFeedPosts(
+  onUpdate: (posts: FeedPostRecord[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const q = query(collection(db, 'posts'), orderBy('createdAt', 'desc'), limit(60));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onUpdate(snap.docs.map((d) => docToFeedPost(d.id, d.data())));
+    },
+    (err) => onError?.(err)
+  );
+}
+
+export async function createFeedPost(opts: {
+  authorUid: string;
+  kind: FeedPostKind;
+  mediaFocus: FeedMediaFocus;
+  text: string;
+  attachedMedia?: AttachedPostMedia | null;
+  linkedMedia?: AttachedPostMedia[];
+}): Promise<string> {
+  const postId = `post-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const payload: Record<string, unknown> = {
+    id: postId,
+    authorUid: opts.authorUid,
+    kind: opts.kind,
+    mediaFocus: opts.mediaFocus,
+    text: opts.text.trim().slice(0, 1500),
+    likedBy: [],
+    commentCount: 0,
+    createdAt: Date.now(),
+  };
+
+  const mediaList = (
+    opts.linkedMedia && opts.linkedMedia.length > 0
+      ? opts.linkedMedia
+      : opts.attachedMedia
+        ? [opts.attachedMedia]
+        : []
+  ).slice(0, 4);
+
+  if (mediaList.length > 0) {
+    const cleanList = mediaList.map(sanitizeAttachedMedia);
+    payload.linkedMedia = cleanList;
+    payload.attachedMedia = cleanList[0];
+  }
+
+  await setDoc(doc(db, 'posts', postId), payload);
+  return postId;
+}
+
+export async function deleteFeedPost(postId: string): Promise<void> {
+  const commentsSnap = await getDocs(collection(db, 'posts', postId, 'comments'));
+  const batch = writeBatch(db);
+  for (const c of commentsSnap.docs) {
+    batch.delete(c.ref);
+  }
+  batch.delete(doc(db, 'posts', postId));
+  await batch.commit();
+}
+
+export async function togglePostLike(
+  post: FeedPostRecord,
+  myUid: string
+): Promise<void> {
+  const postRef = doc(db, 'posts', post.id);
+  const alreadyLiked = post.likedBy.includes(myUid);
+
+  if (alreadyLiked) {
+    await updateDoc(postRef, { likedBy: arrayRemove(myUid) });
+    if (post.authorUid && post.authorUid !== myUid) {
+      deleteDoc(doc(db, 'notifications', `like-${post.id}-${myUid}`)).catch(() => {});
+    }
+  } else {
+    await updateDoc(postRef, { likedBy: arrayUnion(myUid) });
+    // Notify the post author (if liking someone else's post)
+    if (post.authorUid && post.authorUid !== myUid) {
+      const notifId = `like-${post.id}-${myUid}`;
+      setDoc(doc(db, 'notifications', notifId), {
+        id: notifId,
+        toUid: post.authorUid,
+        fromUid: myUid,
+        type: 'like',
+        postId: post.id,
+        postExcerpt: post.text.slice(0, 140),
+        read: false,
+        createdAt: Date.now(),
+      }).catch(console.error);
+    }
+  }
+}
+
+export function subscribeToPostComments(
+  postId: string,
+  onUpdate: (comments: PostCommentRecord[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const q = query(
+    collection(db, 'posts', postId, 'comments'),
+    orderBy('createdAt', 'asc')
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      onUpdate(snap.docs.map((d) => docToComment(d.id, d.data())));
+    },
+    (err) => onError?.(err)
+  );
+}
+
+export async function addPostComment(
+  post: FeedPostRecord,
+  authorUid: string,
+  text: string
+): Promise<void> {
+  const cleanText = text.trim().slice(0, 1000);
+  if (!cleanText) return;
+
+  const commentId = `cmt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const now = Date.now();
+
+  await setDoc(doc(db, 'posts', post.id, 'comments', commentId), {
+    id: commentId,
+    postId: post.id,
+    authorUid,
+    text: cleanText,
+    createdAt: now,
+  });
+
+  await updateDoc(doc(db, 'posts', post.id), {
+    commentCount: increment(1),
+  }).catch(console.error);
+
+  if (post.authorUid && post.authorUid !== authorUid) {
+    const notifId = `cmt-${commentId}`;
+    setDoc(doc(db, 'notifications', notifId), {
+      id: notifId,
+      toUid: post.authorUid,
+      fromUid: authorUid,
+      type: 'comment',
+      postId: post.id,
+      postExcerpt: post.text.slice(0, 140),
+      commentText: cleanText.slice(0, 300),
+      read: false,
+      createdAt: now,
+    }).catch(console.error);
+  }
+}
+
+export async function deletePostComment(
+  postId: string,
+  commentId: string
+): Promise<void> {
+  await deleteDoc(doc(db, 'posts', postId, 'comments', commentId));
+  await updateDoc(doc(db, 'posts', postId), {
+    commentCount: increment(-1),
+  }).catch(() => {});
+}
+
+export function subscribeToActivityNotifications(
+  uid: string,
+  onUpdate: (items: ActivityNotificationRecord[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const q = query(collection(db, 'notifications'), where('toUid', '==', uid));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => docToActivityNotification(d.id, d.data()))
+        .sort((a, b) => b.createdAt - a.createdAt);
+      onUpdate(list);
+    },
+    (err) => onError?.(err)
+  );
+}
+
+export async function markActivityNotificationsRead(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  const batch = writeBatch(db);
+  for (const id of ids) {
+    batch.update(doc(db, 'notifications', id), { read: true });
+  }
+  await batch.commit();
+}
+
+export async function deleteActivityNotification(id: string): Promise<void> {
+  await deleteDoc(doc(db, 'notifications', id));
 }

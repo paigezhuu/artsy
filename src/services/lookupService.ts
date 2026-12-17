@@ -516,6 +516,98 @@ export async function searchMediaOnline(
   return searchTvMultiSource(trimmed, signal);
 }
 
+export interface SongLookupResult {
+  id: string;
+  title: string;
+  creator: string;
+  albumTitle: string;
+  year: number | null;
+  coverUrl?: string;
+  deezerAlbumId?: number;
+  itunesCollectionId?: number;
+}
+
+export async function searchSongsOnline(
+  query: string,
+  signal?: AbortSignal
+): Promise<SongLookupResult[]> {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+
+  const [dzRes, appleRes] = await Promise.allSettled([
+    fetchDeezerJson<any>(`/search/track?q=${encodeURIComponent(trimmed)}&limit=14`, signal),
+    fetch(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(
+        trimmed
+      )}&media=music&entity=song&limit=14`,
+      { signal }
+    ).then((r) => (r.ok ? r.json() : { results: [] })),
+  ]);
+
+  const dzTracks: SongLookupResult[] =
+    dzRes.status === 'fulfilled'
+      ? (dzRes.value?.data || []).map((t: any) => ({
+          id: `dz-song-${t.id}`,
+          title: t.title || 'Untitled Song',
+          creator: t.artist?.name || 'Unknown Artist',
+          albumTitle: t.album?.title || '',
+          year: null,
+          coverUrl:
+            t.album?.cover_xl ||
+            t.album?.cover_big ||
+            t.album?.cover_medium ||
+            undefined,
+          deezerAlbumId: typeof t.album?.id === 'number' ? t.album.id : undefined,
+        }))
+      : [];
+
+  const appleTracks: SongLookupResult[] =
+    appleRes.status === 'fulfilled'
+      ? (appleRes.value?.results || [])
+          .filter((item: any) => item.wrapperType === 'track' && item.kind === 'song')
+          .map((item: any) => ({
+            id: `apple-song-${item.trackId}`,
+            title: item.trackName || 'Untitled Song',
+            creator: item.artistName || 'Unknown Artist',
+            albumTitle: item.collectionName || '',
+            year: extractYear(item.releaseDate),
+            coverUrl: upgradeAppleArtwork(item.artworkUrl100),
+            itunesCollectionId:
+              typeof item.collectionId === 'number' ? item.collectionId : undefined,
+          }))
+      : [];
+
+  const merged = new Map<string, SongLookupResult>();
+
+  for (const item of dzTracks) {
+    const key = `${normalize(item.title)}::${normalize(item.creator)}`;
+    if (!merged.has(key)) merged.set(key, item);
+  }
+
+  for (const item of appleTracks) {
+    const key = `${normalize(item.title)}::${normalize(item.creator)}`;
+    const existing = merged.get(key);
+    if (!existing) {
+      merged.set(key, item);
+    } else {
+      if (!existing.year && item.year) existing.year = item.year;
+      if (!existing.coverUrl && item.coverUrl) existing.coverUrl = item.coverUrl;
+      if (!existing.albumTitle && item.albumTitle) existing.albumTitle = item.albumTitle;
+      if (!existing.itunesCollectionId && item.itunesCollectionId) {
+        existing.itunesCollectionId = item.itunesCollectionId;
+      }
+    }
+  }
+
+  return Array.from(merged.values())
+    .sort((a, b) => {
+      const scoreA = scoreMatch(trimmed, '', a.title, a.creator) + (a.coverUrl ? 10 : 0);
+      const scoreB = scoreMatch(trimmed, '', b.title, b.creator) + (b.coverUrl ? 10 : 0);
+      return scoreB - scoreA;
+    })
+    .slice(0, 12);
+}
+
 // ============================================================================
 // FULL ALBUM DETAILS & COMPLETE TRACKLIST FETCHING (Deezer JSONP primary, iTunes fallback)
 // ============================================================================

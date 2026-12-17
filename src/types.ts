@@ -1,6 +1,6 @@
 export type MediaType = 'book' | 'music' | 'movie' | 'tv';
 
-export type ViewMode = 'grid' | 'table' | 'profile';
+export type ViewMode = 'feed' | 'grid' | 'table' | 'profile';
 
 export type SortOption =
   | 'recent'
