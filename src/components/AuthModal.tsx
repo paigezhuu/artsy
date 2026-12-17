@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { X, Mail, Lock, User, AtSign, Loader2, Cloud } from 'lucide-react';
+import { X, Mail, Lock, User, AtSign, Loader2, Cloud, Check, AlertCircle } from 'lucide-react';
 import {
   createUserWithEmailAndPassword,
   sendPasswordResetEmail,
@@ -8,16 +8,19 @@ import {
   updateProfile as updateFirebaseAuthProfile,
 } from 'firebase/auth';
 import { auth, googleProvider } from '../lib/firebase';
+import {
+  isHandleAvailable,
+  normalizeHandle,
+  validateHandleFormat,
+} from '../services/cloudService';
 
 interface AuthModalProps {
   defaultMode?: 'signin' | 'signup';
-  localEntryCount: number;
   onClose: () => void;
   onAuthSuccess: (opts: {
     isNewAccount: boolean;
     displayName?: string;
     handle?: string;
-    syncLocalEntries: boolean;
   }) => void;
 }
 
@@ -44,7 +47,6 @@ function formatAuthError(code?: string): string {
 
 export const AuthModal: React.FC<AuthModalProps> = ({
   defaultMode = 'signin',
-  localEntryCount,
   onClose,
   onAuthSuccess,
 }) => {
@@ -52,9 +54,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [name, setName] = useState('');
   const [handle, setHandle] = useState('');
   const [handleTouched, setHandleTouched] = useState(false);
+  const [handleStatus, setHandleStatus] = useState<
+    'idle' | 'checking' | 'available' | 'taken' | 'invalid'
+  >('idle');
+  const [handleMessage, setHandleMessage] = useState('');
+
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [syncLocal, setSyncLocal] = useState(localEntryCount > 0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [resetSent, setResetSent] = useState(false);
@@ -67,15 +73,54 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
+  // Live unique username availability check during Sign Up
+  useEffect(() => {
+    if (mode !== 'signup') return;
+    const clean = normalizeHandle(handle);
+    if (!clean) {
+      setHandleStatus('idle');
+      setHandleMessage('');
+      return;
+    }
+    const formatErr = validateHandleFormat(clean);
+    if (formatErr) {
+      setHandleStatus('invalid');
+      setHandleMessage(formatErr);
+      return;
+    }
+
+    let active = true;
+    setHandleStatus('checking');
+    setHandleMessage('Checking availability...');
+    const timer = window.setTimeout(async () => {
+      try {
+        const available = await isHandleAvailable(clean);
+        if (!active) return;
+        if (available) {
+          setHandleStatus('available');
+          setHandleMessage(`@${clean} is available`);
+        } else {
+          setHandleStatus('taken');
+          setHandleMessage(`@${clean} is already taken — pick another username`);
+        }
+      } catch {
+        if (active) {
+          setHandleStatus('idle');
+          setHandleMessage('');
+        }
+      }
+    }, 320);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [handle, mode]);
+
   const handleNameChange = (val: string) => {
     setName(val);
     if (!handleTouched) {
-      setHandle(
-        val
-          .toLowerCase()
-          .replace(/[^a-z0-9._-]/g, '')
-          .slice(0, 24)
-      );
+      setHandle(normalizeHandle(val).slice(0, 24));
     }
   };
 
@@ -89,7 +134,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       onAuthSuccess({
         isNewAccount: isNew,
         displayName: cred.user.displayName || undefined,
-        syncLocalEntries: isNew && syncLocal,
       });
       onClose();
     } catch (err: any) {
@@ -103,28 +147,49 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     e.preventDefault();
     setError('');
     setResetSent(false);
-    setLoading(true);
 
-    try {
-      if (mode === 'signup') {
+    if (mode === 'signup') {
+      const cleanHandle = normalizeHandle(handle);
+      const formatErr = validateHandleFormat(cleanHandle);
+      if (formatErr) {
+        setError(formatErr);
+        return;
+      }
+
+      setLoading(true);
+      try {
+        // Verify username is still available before creating Auth user
+        const available = await isHandleAvailable(cleanHandle);
+        if (!available) {
+          setHandleStatus('taken');
+          setHandleMessage(`@${cleanHandle} is already taken — pick another username`);
+          setError(`Username @${cleanHandle} is already taken. Please choose another one.`);
+          setLoading(false);
+          return;
+        }
+
         const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
-        const cleanName = name.trim() || email.split('@')[0] || 'Listener';
+        const cleanName = name.trim() || cleanHandle;
         await updateFirebaseAuthProfile(cred.user, { displayName: cleanName });
         onAuthSuccess({
           isNewAccount: true,
           displayName: cleanName,
-          handle: handle.trim().replace(/^@+/, '') || undefined,
-          syncLocalEntries: syncLocal,
+          handle: cleanHandle,
         });
         onClose();
-      } else {
-        await signInWithEmailAndPassword(auth, email.trim(), password);
-        onAuthSuccess({
-          isNewAccount: false,
-          syncLocalEntries: false,
-        });
-        onClose();
+      } catch (err: any) {
+        setError(formatAuthError(err?.code));
+      } finally {
+        setLoading(false);
       }
+      return;
+    }
+
+    setLoading(true);
+    try {
+      await signInWithEmailAndPassword(auth, email.trim(), password);
+      onAuthSuccess({ isNewAccount: false });
+      onClose();
     } catch (err: any) {
       setError(formatAuthError(err?.code));
     } finally {
@@ -174,8 +239,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         <div className="modal-body">
           <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--ink-secondary)' }}>
             {mode === 'signin'
-              ? 'Sign in to sync your books, albums, movies, TV shows, and shelf across devices.'
-              : 'Save your ratings to the cloud and get a public Coda profile friends can search up.'}
+              ? 'Sign in to access your saved ratings, shelf, and profile.'
+              : 'Start fresh with a clean library and your own unique @username.'}
           </p>
 
           {/* Google Sign-In */}
@@ -210,59 +275,91 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             <span>or with email</span>
           </div>
 
-          <form onSubmit={handleEmailSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <form
+            onSubmit={handleEmailSubmit}
+            style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
+          >
             {mode === 'signup' && (
-              <div className="form-row-2">
-                <div className="field-group">
-                  <label className="field-label">Display Name</label>
-                  <div style={{ position: 'relative' }}>
-                    <User
-                      size={14}
-                      style={{
-                        position: 'absolute',
-                        left: 11,
-                        top: '50%',
-                        transform: 'translateY(-50%)',
-                        color: 'var(--ink-muted)',
-                      }}
-                    />
-                    <input
-                      required
-                      className="field-input"
-                      style={{ paddingLeft: 32 }}
-                      placeholder="Paige"
-                      value={name}
-                      onChange={(e) => handleNameChange(e.target.value)}
-                    />
+              <>
+                <div className="form-row-2">
+                  <div className="field-group">
+                    <label className="field-label">Display Name</label>
+                    <div style={{ position: 'relative' }}>
+                      <User
+                        size={14}
+                        style={{
+                          position: 'absolute',
+                          left: 11,
+                          top: '50%',
+                          transform: 'translateY(-50%)',
+                          color: 'var(--ink-muted)',
+                        }}
+                      />
+                      <input
+                        required
+                        className="field-input"
+                        style={{ paddingLeft: 32 }}
+                        placeholder="Paige"
+                        value={name}
+                        onChange={(e) => handleNameChange(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="field-group">
+                    <label className="field-label">Unique Username</label>
+                    <div style={{ position: 'relative' }}>
+                      <AtSign
+                        size={14}
+                        style={{
+                          position: 'absolute',
+                          left: 11,
+                          top: '50%',
+                          transform: 'translateY(-50%)',
+                          color: 'var(--ink-muted)',
+                        }}
+                      />
+                      <input
+                        required
+                        minLength={3}
+                        maxLength={40}
+                        className="field-input"
+                        style={{ paddingLeft: 32 }}
+                        placeholder="paige"
+                        value={handle}
+                        onChange={(e) => {
+                          setHandleTouched(true);
+                          setHandle(normalizeHandle(e.target.value));
+                        }}
+                      />
+                    </div>
                   </div>
                 </div>
-                <div className="field-group">
-                  <label className="field-label">Handle</label>
-                  <div style={{ position: 'relative' }}>
-                    <AtSign
-                      size={14}
-                      style={{
-                        position: 'absolute',
-                        left: 11,
-                        top: '50%',
-                        transform: 'translateY(-50%)',
-                        color: 'var(--ink-muted)',
-                      }}
-                    />
-                    <input
-                      required
-                      className="field-input"
-                      style={{ paddingLeft: 32 }}
-                      placeholder="paige"
-                      value={handle}
-                      onChange={(e) => {
-                        setHandleTouched(true);
-                        setHandle(e.target.value.toLowerCase().replace(/[^a-z0-9._-]/g, ''));
-                      }}
-                    />
+
+                {handleMessage && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      fontSize: '0.76rem',
+                      marginTop: -6,
+                      color:
+                        handleStatus === 'available'
+                          ? 'var(--accent-tv)'
+                          : handleStatus === 'taken' || handleStatus === 'invalid'
+                            ? 'var(--heart-fill)'
+                            : 'var(--ink-muted)',
+                    }}
+                  >
+                    {handleStatus === 'checking' && <Loader2 size={12} className="spin" />}
+                    {handleStatus === 'available' && <Check size={12} />}
+                    {(handleStatus === 'taken' || handleStatus === 'invalid') && (
+                      <AlertCircle size={12} />
+                    )}
+                    <span>{handleMessage}</span>
                   </div>
-                </div>
-              </div>
+                )}
+              </>
             )}
 
             <div className="field-group">
@@ -291,7 +388,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </div>
 
             <div className="field-group">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                }}
+              >
                 <label className="field-label">Password</label>
                 {mode === 'signin' && (
                   <button
@@ -334,26 +437,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
             </div>
 
-            {mode === 'signup' && localEntryCount > 0 && (
-              <label
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  fontSize: '0.82rem',
-                  color: 'var(--ink-secondary)',
-                  cursor: 'pointer',
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={syncLocal}
-                  onChange={(e) => setSyncLocal(e.target.checked)}
-                />
-                Save my current {localEntryCount} local items to this account
-              </label>
-            )}
-
             {error && (
               <div
                 style={{
@@ -386,7 +469,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               type="submit"
               className="primary-btn"
               style={{ width: '100%', height: 40, marginTop: 4 }}
-              disabled={loading}
+              disabled={
+                loading ||
+                (mode === 'signup' &&
+                  (handleStatus === 'taken' ||
+                    handleStatus === 'invalid' ||
+                    handleStatus === 'checking'))
+              }
             >
               {loading && <Loader2 size={15} className="spin" />}
               {mode === 'signin' ? 'Sign In' : 'Create Account'}

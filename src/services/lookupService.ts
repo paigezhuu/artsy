@@ -1,13 +1,10 @@
 import { AlbumTrack, LookupResult, MediaEntry, MediaType } from '../types';
 
-const IS_BROWSER = typeof window !== 'undefined';
-const DEEZER_BASE = IS_BROWSER ? '/api/deezer' : 'https://api.deezer.com';
-const OPEN_LIBRARY_BASE = IS_BROWSER ? '/api/openlibrary' : 'https://openlibrary.org';
-const IMDB_BASE = IS_BROWSER ? '/api/imdb' : 'https://v3.sg.media-imdb.com';
+const IS_BROWSER = typeof window !== 'undefined' && typeof document !== 'undefined';
 
 function extractYear(dateStr?: string | null): number | null {
   if (!dateStr) return null;
-  const match = String(dateStr).match(/\d{4}/);
+  const match = String(dateStr).match(/\b(18|19|20)\d{2}\b/);
   return match ? parseInt(match[0], 10) : null;
 }
 
@@ -19,11 +16,6 @@ function normalize(str?: string | null): string {
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-}
-
-function optimizeAmazonPoster(url?: string): string | undefined {
-  if (!url) return undefined;
-  return url.replace(/\._V1_\.jpg$/i, '._V1_UX600_.jpg');
 }
 
 function upgradeAppleArtwork(url?: string): string | undefined {
@@ -39,6 +31,93 @@ function formatRecordType(raw?: string): string | undefined {
   if (lower === 'album') return 'Album';
   if (lower === 'compile') return 'Compilation';
   return undefined;
+}
+
+function cleanWikiTitle(raw: string): string {
+  return raw.replace(/\s*\((?:\d{4}\s+)?(?:film|TV series|miniseries|American TV series|British TV series|South Korean TV series|animated series)\)$/i, '').trim();
+}
+
+function extractDirectorFromWikiDesc(desc?: string): string {
+  if (!desc) return 'Film';
+  const m = desc.match(/(?:directed by|film by|movie by)\s+([^,;()]+)/i);
+  return m ? m[1].trim() : 'Film';
+}
+
+/**
+ * Lightweight JSONP helper for Deezer's public API so it works 100% directly
+ * from static Firebase Hosting with zero CORS proxy needed.
+ */
+let jsonpCounter = 0;
+function fetchDeezerJson<T = any>(pathAndQuery: string, signal?: AbortSignal): Promise<T> {
+  const sep = pathAndQuery.includes('?') ? '&' : '?';
+
+  if (!IS_BROWSER) {
+    return fetch(`https://api.deezer.com${pathAndQuery}`, { signal }).then((r) => {
+      if (!r.ok) throw new Error('Deezer request failed');
+      return r.json();
+    });
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+
+    const cbName = `__codaDzCb_${Date.now()}_${++jsonpCounter}`;
+    const script = document.createElement('script');
+    let settled = false;
+
+    const cleanup = () => {
+      try {
+        delete (window as any)[cbName];
+      } catch {
+        (window as any)[cbName] = undefined;
+      }
+      script.remove();
+    };
+
+    const timer = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(new Error('Deezer JSONP timed out'));
+      }
+    }, 9000);
+
+    const onAbort = () => {
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(timer);
+        cleanup();
+        reject(new DOMException('Aborted', 'AbortError'));
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    (window as any)[cbName] = (data: T) => {
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        cleanup();
+        resolve(data);
+      }
+    };
+
+    script.onerror = () => {
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        cleanup();
+        reject(new Error('Deezer JSONP script error'));
+      }
+    };
+
+    script.src = `https://api.deezer.com${pathAndQuery}${sep}output=jsonp&callback=${cbName}`;
+    document.head.appendChild(script);
+  });
 }
 
 function scoreMatch(
@@ -76,7 +155,6 @@ function scoreMatch(
     else if (diff <= 1) score += 10;
   }
 
-  // Penalize tribute / karaoke / instrumental cover spam unless user explicitly searched for it
   if (
     !tTitle.includes('tribute') &&
     !tTitle.includes('karaoke') &&
@@ -92,7 +170,7 @@ function scoreMatch(
 }
 
 // ============================================================================
-// MULTI-SOURCE SEARCH (Deezer + Apple Music, Apple Books + Open Library, IMDb + TVMaze)
+// MULTI-SOURCE BROWSER-NATIVE SEARCH (100% static-hosting compatible, zero proxy!)
 // ============================================================================
 
 async function searchBooksMultiSource(
@@ -105,7 +183,7 @@ async function searchBooksMultiSource(
       { signal }
     ).then((r) => (r.ok ? r.json() : { results: [] })),
     fetch(
-      `${OPEN_LIBRARY_BASE}/search.json?q=${encodeURIComponent(query)}&limit=12&fields=key,title,author_name,first_publish_year,cover_i,subject`,
+      `https://openlibrary.org/search.json?q=${encodeURIComponent(query)}&limit=12&fields=key,title,author_name,first_publish_year,cover_i`,
       { signal }
     ).then((r) => (r.ok ? r.json() : { docs: [] })),
   ]);
@@ -136,7 +214,6 @@ async function searchBooksMultiSource(
         }))
       : [];
 
-  // Merge & deduplicate by normalized title + author surname
   const merged = new Map<string, LookupResult>();
   const makeKey = (item: LookupResult) => {
     const t = normalize(item.title).replace(/\s*\(.*?\)\s*/g, '');
@@ -155,7 +232,6 @@ async function searchBooksMultiSource(
     if (!existing) {
       merged.set(key, item);
     } else {
-      // Enrich Apple Books entry with original first_publish_year if Open Library has an earlier year
       if (item.year && (!existing.year || item.year < existing.year)) {
         existing.year = item.year;
       }
@@ -167,10 +243,8 @@ async function searchBooksMultiSource(
 
   return Array.from(merged.values())
     .sort((a, b) => {
-      const scoreA =
-        scoreMatch(query, '', a.title, a.creator) + (a.coverUrl ? 10 : 0);
-      const scoreB =
-        scoreMatch(query, '', b.title, b.creator) + (b.coverUrl ? 10 : 0);
+      const scoreA = scoreMatch(query, '', a.title, a.creator) + (a.coverUrl ? 10 : 0);
+      const scoreB = scoreMatch(query, '', b.title, b.creator) + (b.coverUrl ? 10 : 0);
       return scoreB - scoreA;
     })
     .slice(0, 12);
@@ -181,10 +255,10 @@ async function searchMusicMultiSource(
   signal?: AbortSignal
 ): Promise<LookupResult[]> {
   const [deezerRes, itunesRes] = await Promise.allSettled([
-    fetch(
-      `${DEEZER_BASE}/search/album?q=${encodeURIComponent(query)}&limit=18`,
-      { signal }
-    ).then((r) => (r.ok ? r.json() : { data: [] })),
+    fetchDeezerJson<any>(
+      `/search/album?q=${encodeURIComponent(query)}&limit=18`,
+      signal
+    ),
     fetch(
       `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&entity=album&country=US&limit=18`,
       { signal }
@@ -193,7 +267,7 @@ async function searchMusicMultiSource(
 
   const deezerItems: LookupResult[] =
     deezerRes.status === 'fulfilled'
-      ? (deezerRes.value.data || []).map((a: any, idx: number) => ({
+      ? (deezerRes.value?.data || []).map((a: any, idx: number) => ({
           id: `dz-${a.id || idx}`,
           type: 'music' as const,
           title: a.title || 'Untitled Release',
@@ -226,20 +300,16 @@ async function searchMusicMultiSource(
         }))
       : [];
 
-  // Deduplicate by normalized title + artist (keeping Deezer primary & enriching with iTunes year/genre/id!)
   const merged = new Map<string, LookupResult>();
   const makeKey = (item: LookupResult) => {
-    const cleanTitle = normalize(
-      item.title.replace(/\s*-\s*(Single|EP)$/i, '')
-    );
+    const cleanTitle = normalize(item.title.replace(/\s*-\s*(Single|EP)$/i, ''));
     return `${cleanTitle}::${normalize(item.creator)}`;
   };
 
   for (const item of deezerItems) {
     const key = makeKey(item);
     const existing = merged.get(key);
-    // If Deezer returns two identical versions (clean + explicit), prefer the one with more tracks or first one
-    if (!existing || ((item.trackCount || 0) > (existing.trackCount || 0))) {
+    if (!existing || (item.trackCount || 0) > (existing.trackCount || 0)) {
       merged.set(key, item);
     }
   }
@@ -257,7 +327,6 @@ async function searchMusicMultiSource(
     }
   }
 
-  // Rank full albums & EPs cleanly above tribute spam & 1-track singles
   return Array.from(merged.values())
     .sort((a, b) => {
       const bonus = (x: LookupResult) => {
@@ -287,42 +356,93 @@ async function searchMoviesMultiSource(
   query: string,
   signal?: AbortSignal
 ): Promise<LookupResult[]> {
-  const cleanQuery = query.replace(/[/?#]/g, ' ').trim();
-  const res = await fetch(
-    `${IMDB_BASE}/suggestion/x/${encodeURIComponent(cleanQuery)}.json`,
-    { signal }
-  );
-  if (!res.ok) throw new Error('Movie lookup failed');
-  const data = await res.json();
-  const movies = (data.d || []).filter((item: any) => {
-    const id = String(item.id || '');
-    if (!id.startsWith('tt')) return false;
-    const qid = String(item.qid || '');
-    return qid !== 'tvSeries' && qid !== 'tvMiniSeries' && qid !== 'tvEpisode';
+  // Query Wikipedia Action API with pilicense=any&origin=* (100% CORS-native, real theatrical posters + directors!)
+  const [filmQueryRes, plainQueryRes] = await Promise.allSettled([
+    fetch(
+      `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
+        `${query} film`
+      )}&gsrlimit=12&prop=pageimages|description&piprop=thumbnail&pithumbsize=600&pilicense=any&format=json&origin=*`,
+      { signal }
+    ).then((r): Promise<any> => (r.ok ? r.json() : Promise.resolve({}))),
+    fetch(
+      `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
+        query
+      )}&gsrlimit=8&prop=pageimages|description&piprop=thumbnail&pithumbsize=600&pilicense=any&format=json&origin=*`,
+      { signal }
+    ).then((r): Promise<any> => (r.ok ? r.json() : Promise.resolve({}))),
+  ]);
+
+  const rawPages: any[] = [];
+  if (filmQueryRes.status === 'fulfilled' && filmQueryRes.value?.query?.pages) {
+    rawPages.push(...Object.values(filmQueryRes.value.query.pages));
+  }
+  if (plainQueryRes.status === 'fulfilled' && plainQueryRes.value?.query?.pages) {
+    rawPages.push(...Object.values(plainQueryRes.value.query.pages));
+  }
+
+  const seen = new Set<number>();
+  const filmPages = rawPages.filter((p: any) => {
+    if (!p || !p.pageid || seen.has(p.pageid)) return false;
+    seen.add(p.pageid);
+    const desc = String(p.description || '').toLowerCase();
+    const title = String(p.title || '').toLowerCase();
+    // Keep actual films (exclude soundtracks, albums, disambiguation pages, people)
+    if (desc.includes('soundtrack') || desc.includes('album') || desc.includes('disambiguation')) {
+      return false;
+    }
+    return (
+      desc.includes('film') ||
+      desc.includes('movie') ||
+      title.includes('(film)') ||
+      /\(\d{4}\s+film\)/.test(title)
+    );
   });
 
-  return movies.slice(0, 12).map((item: any, idx: number) => ({
-    id: String(item.id || `imdb-movie-${idx}`),
-    type: 'movie' as const,
-    title: item.l || 'Untitled Film',
-    creator: item.s ? String(item.s).split(',')[0].trim() : 'Film',
-    year: typeof item.y === 'number' ? item.y : extractYear(item.yr),
-    coverUrl: optimizeAmazonPoster(item.i?.imageUrl),
-  }));
+  const mapped = filmPages.map((p: any) => {
+    const desc = String(p.description || '');
+    return {
+      wikiRank: typeof p.index === 'number' ? p.index : 50,
+      result: {
+        id: `wiki-film-${p.pageid}`,
+        type: 'movie' as const,
+        title: cleanWikiTitle(String(p.title || 'Untitled Film')),
+        creator: extractDirectorFromWikiDesc(desc),
+        year: extractYear(desc) || extractYear(p.title),
+        coverUrl: p.thumbnail?.source || undefined,
+      },
+    };
+  });
+
+  return mapped
+    .sort((a, b) => {
+      const scoreA =
+        scoreMatch(query, '', a.result.title, a.result.creator) +
+        (a.result.coverUrl ? 14 : 0) -
+        a.wikiRank * 2;
+      const scoreB =
+        scoreMatch(query, '', b.result.title, b.result.creator) +
+        (b.result.coverUrl ? 14 : 0) -
+        b.wikiRank * 2;
+      return scoreB - scoreA;
+    })
+    .map((x) => x.result)
+    .slice(0, 12);
 }
 
 async function searchTvMultiSource(
   query: string,
   signal?: AbortSignal
 ): Promise<LookupResult[]> {
-  const cleanQuery = query.replace(/[/?#]/g, ' ').trim();
-  const [tvmazeRes, imdbRes] = await Promise.allSettled([
+  const [tvmazeRes, wikiTvRes] = await Promise.allSettled([
     fetch(`https://api.tvmaze.com/search/shows?q=${encodeURIComponent(query)}`, { signal }).then(
       (r) => (r.ok ? r.json() : [])
     ),
-    fetch(`${IMDB_BASE}/suggestion/x/${encodeURIComponent(cleanQuery)}.json`, { signal }).then(
-      (r) => (r.ok ? r.json() : { d: [] })
-    ),
+    fetch(
+      `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
+        `${query} television series`
+      )}&gsrlimit=8&prop=pageimages|description&piprop=thumbnail&pithumbsize=600&pilicense=any&format=json&origin=*`,
+      { signal }
+    ).then((r): Promise<any> => (r.ok ? r.json() : Promise.resolve({}))),
   ]);
 
   const tvmazeItems: LookupResult[] =
@@ -341,21 +461,25 @@ async function searchTvMultiSource(
         })
       : [];
 
-  const imdbTvItems: LookupResult[] =
-    imdbRes.status === 'fulfilled'
-      ? (imdbRes.value.d || [])
-          .filter(
-            (item: any) =>
-              String(item.id || '').startsWith('tt') &&
-              (item.qid === 'tvSeries' || item.qid === 'tvMiniSeries')
-          )
-          .map((item: any, idx: number) => ({
-            id: `imdb-tv-${item.id || idx}`,
+  const wikiTvItems: LookupResult[] =
+    wikiTvRes.status === 'fulfilled' && wikiTvRes.value?.query?.pages
+      ? Object.values(wikiTvRes.value.query.pages)
+          .filter((p: any) => {
+            const desc = String(p.description || '').toLowerCase();
+            return (
+              desc.includes('television') ||
+              desc.includes('tv series') ||
+              desc.includes('miniseries') ||
+              desc.includes('anime')
+            );
+          })
+          .map((p: any) => ({
+            id: `wiki-tv-${p.pageid}`,
             type: 'tv' as const,
-            title: item.l || 'Untitled Show',
-            creator: item.s ? String(item.s).split(',')[0].trim() : 'TV Series',
-            year: typeof item.y === 'number' ? item.y : extractYear(item.yr),
-            coverUrl: optimizeAmazonPoster(item.i?.imageUrl),
+            title: cleanWikiTitle(String(p.title || 'Untitled Show')),
+            creator: 'TV Series',
+            year: extractYear(p.description) || extractYear(p.title),
+            coverUrl: p.thumbnail?.source || undefined,
           }))
       : [];
 
@@ -364,14 +488,13 @@ async function searchTvMultiSource(
     const key = `${normalize(item.title)}::${item.year || ''}`;
     if (!merged.has(key)) merged.set(key, item);
   }
-  for (const item of imdbTvItems) {
-    const key = `${normalize(item.title)}::${item.year || ''}`;
+  for (const item of wikiTvItems) {
     const existingByTitle = Array.from(merged.values()).find(
       (x) => normalize(x.title) === normalize(item.title)
     );
-    if (!merged.has(key) && !existingByTitle) {
-      merged.set(key, item);
-    } else if (existingByTitle && !existingByTitle.coverUrl && item.coverUrl) {
+    if (!existingByTitle) {
+      merged.set(`${normalize(item.title)}::${item.year || ''}`, item);
+    } else if (!existingByTitle.coverUrl && item.coverUrl) {
       existingByTitle.coverUrl = item.coverUrl;
     }
   }
@@ -394,7 +517,7 @@ export async function searchMediaOnline(
 }
 
 // ============================================================================
-// FULL ALBUM DETAILS & COMPLETE TRACKLIST FETCHING (Deezer primary, iTunes fallback)
+// FULL ALBUM DETAILS & COMPLETE TRACKLIST FETCHING (Deezer JSONP primary, iTunes fallback)
 // ============================================================================
 
 export async function fetchDeezerAlbumDetails(
@@ -405,21 +528,19 @@ export async function fetchDeezerAlbumDetails(
   year: number | null;
   coverUrl?: string;
 }> {
-  const res = await fetch(`${DEEZER_BASE}/album/${albumId}`, { signal });
-  if (!res.ok) throw new Error('Deezer album lookup failed');
-  const album = await res.json();
+  const album = await fetchDeezerJson<any>(`/album/${albumId}`, signal);
 
   let rawTracks: any[] = album?.tracks?.data || [];
   const totalExpected = typeof album?.nb_tracks === 'number' ? album.nb_tracks : rawTracks.length;
 
   if (totalExpected > rawTracks.length) {
     try {
-      const trkRes = await fetch(`${DEEZER_BASE}/album/${albumId}/tracks?limit=200`, { signal });
-      if (trkRes.ok) {
-        const trkData = await trkRes.json();
-        if (Array.isArray(trkData?.data) && trkData.data.length > rawTracks.length) {
-          rawTracks = trkData.data;
-        }
+      const trkData = await fetchDeezerJson<any>(
+        `/album/${albumId}/tracks?limit=200`,
+        signal
+      );
+      if (Array.isArray(trkData?.data) && trkData.data.length > rawTracks.length) {
+        rawTracks = trkData.data;
       }
     } catch {
       // keep inline tracks
@@ -483,7 +604,6 @@ export async function fetchTracklistForRelease(
   deezerAlbumId?: number;
   itunesCollectionId?: number;
 }> {
-  // 1. Direct Deezer album ID
   if (opts.deezerAlbumId) {
     try {
       const details = await fetchDeezerAlbumDetails(opts.deezerAlbumId, signal);
@@ -495,7 +615,6 @@ export async function fetchTracklistForRelease(
     }
   }
 
-  // 2. Direct iTunes collection ID
   if (opts.itunesCollectionId) {
     try {
       const tracks = await fetchItunesAlbumTracklist(opts.itunesCollectionId, signal);
@@ -507,7 +626,6 @@ export async function fetchTracklistForRelease(
     }
   }
 
-  // 3. Search multi-source by title + artist and fetch best match
   const results = await searchMusicMultiSource(`${opts.title} ${opts.creator}`, signal);
   const best = results
     .filter((r) => r.deezerAlbumId || r.itunesCollectionId)
@@ -587,7 +705,7 @@ export async function resolveCoverForEntry(
         .filter((r) => r.coverUrl)
         .map((r) => ({
           item: r,
-          score: scoreMatch(entry.title, '', r.title, '', entry.year, r.year),
+          score: scoreMatch(entry.title, entry.creator, r.title, r.creator, entry.year, r.year),
         }))
         .sort((a, b) => b.score - a.score)[0]?.item;
       return { coverUrl: best?.coverUrl };

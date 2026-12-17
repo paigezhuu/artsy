@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Disc3,
@@ -11,7 +11,6 @@ import {
   Upload,
   Download,
   Image as ImageIcon,
-  RotateCcw,
   Trash2,
   Plus,
   ChevronLeft,
@@ -23,6 +22,9 @@ import {
   LogOut,
   Share2,
   ArrowLeft,
+  Loader2,
+  AlertCircle,
+  UserX,
 } from 'lucide-react';
 import {
   AlbumTrack,
@@ -35,6 +37,11 @@ import {
   makeSongShelfRef,
   parseSongShelfRef,
 } from '../types';
+import {
+  isHandleAvailable,
+  normalizeHandle,
+  validateHandleFormat,
+} from '../services/cloudService';
 import { exportArchiveToJson, parseImportedEntries } from '../utils/storage';
 import { MediaCover } from './MediaCover';
 import { StarRating } from './StarRating';
@@ -45,12 +52,14 @@ interface ProfileViewProps {
   scale: RatingScale;
   isOwner: boolean;
   isSignedIn: boolean;
-  userEmail?: string | null;
+  currentUid?: string | null;
+  usesPasswordAuth: boolean;
   onBackToMine?: () => void;
   onOpenAuth: (mode?: 'signin' | 'signup') => void;
   onSignOut: () => void;
+  onDeleteAccount: (password?: string) => Promise<string | null>;
   onCopyProfileLink: () => void;
-  onUpdateProfile: (next: UserProfile, silent?: boolean) => void;
+  onUpdateProfile: (next: UserProfile, silent?: boolean) => Promise<string | null>;
   onSelectEntry: (entry: MediaEntry) => void;
   onImport: (
     imported: MediaEntry[],
@@ -58,7 +67,6 @@ interface ProfileViewProps {
     importedProfile?: UserProfile
   ) => void;
   onFetchAllCovers: () => void;
-  onResetSample: () => void;
   onClearAll: () => void;
 }
 
@@ -100,16 +108,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   scale,
   isOwner,
   isSignedIn,
-  userEmail,
+  currentUid,
+  usesPasswordAuth,
   onBackToMine,
   onOpenAuth,
   onSignOut,
+  onDeleteAccount,
   onCopyProfileLink,
   onUpdateProfile,
   onSelectEntry,
   onImport,
   onFetchAllCovers,
-  onResetSample,
   onClearAll,
 }) => {
   const [editing, setEditing] = useState(false);
@@ -118,6 +127,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [draftBio, setDraftBio] = useState(profile.bio);
   const [draftColor, setDraftColor] = useState(profile.avatarColor);
   const [draftAvatarUrl, setDraftAvatarUrl] = useState(profile.avatarUrl || '');
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [profileError, setProfileError] = useState('');
+  const [handleCheckStatus, setHandleCheckStatus] = useState<
+    'idle' | 'checking' | 'available' | 'taken' | 'invalid'
+  >('idle');
+  const [handleCheckMsg, setHandleCheckMsg] = useState('');
 
   // Editable personal shelf state
   const [editingShelf, setEditingShelf] = useState(false);
@@ -128,9 +143,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [ratingsCategory, setRatingsCategory] = useState<'all' | MediaType>('all');
   const [ratingsSort, setRatingsSort] = useState<'rating_desc' | 'recent'>('rating_desc');
 
+  // Import / Clear / Delete Account states
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
   const [importError, setImportError] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
 
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
@@ -141,24 +162,88 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setDraftBio(profile.bio);
     setDraftColor(profile.avatarColor);
     setDraftAvatarUrl(profile.avatarUrl || '');
+    setProfileError('');
+    setHandleCheckStatus('idle');
+    setHandleCheckMsg('');
     setEditing(true);
   };
 
-  const saveEdit = (e: React.FormEvent) => {
+  // Live username availability check when editing profile while signed in
+  useEffect(() => {
+    if (!editing || !isSignedIn) return;
+    const clean = normalizeHandle(draftHandle);
+    const currentClean = normalizeHandle(profile.handle);
+    if (!clean) {
+      setHandleCheckStatus('invalid');
+      setHandleCheckMsg('Username is required.');
+      return;
+    }
+    const formatErr = validateHandleFormat(clean);
+    if (formatErr) {
+      setHandleCheckStatus('invalid');
+      setHandleCheckMsg(formatErr);
+      return;
+    }
+    if (clean === currentClean) {
+      setHandleCheckStatus('idle');
+      setHandleCheckMsg('');
+      return;
+    }
+
+    let active = true;
+    setHandleCheckStatus('checking');
+    setHandleCheckMsg('Checking username...');
+    const timer = window.setTimeout(async () => {
+      try {
+        const available = await isHandleAvailable(clean, currentUid);
+        if (!active) return;
+        if (available) {
+          setHandleCheckStatus('available');
+          setHandleCheckMsg(`@${clean} is available`);
+        } else {
+          setHandleCheckStatus('taken');
+          setHandleCheckMsg(`@${clean} is already taken`);
+        }
+      } catch {
+        if (active) {
+          setHandleCheckStatus('idle');
+          setHandleCheckMsg('');
+        }
+      }
+    }, 320);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [draftHandle, editing, isSignedIn, profile.handle, currentUid]);
+
+  const saveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    onUpdateProfile({
+    setProfileError('');
+
+    const cleanHandle = normalizeHandle(draftHandle);
+    const formatErr = validateHandleFormat(cleanHandle);
+    if (formatErr) {
+      setProfileError(formatErr);
+      return;
+    }
+
+    setSavingProfile(true);
+    const err = await onUpdateProfile({
       ...profile,
       name: draftName.trim() || 'Listener',
-      handle:
-        draftHandle
-          .trim()
-          .toLowerCase()
-          .replace(/^@+/, '')
-          .replace(/[^a-z0-9._-]/g, '') || 'coda',
+      handle: cleanHandle,
       bio: draftBio.trim(),
       avatarColor: draftColor,
       avatarUrl: draftAvatarUrl || undefined,
     });
+    setSavingProfile(false);
+
+    if (err) {
+      setProfileError(err);
+      return;
+    }
     setEditing(false);
   };
 
@@ -209,6 +294,29 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     reader.readAsText(file);
   };
 
+  const handleConfirmDeleteAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setDeleteError('');
+    if (deleteConfirmText.trim().toLowerCase() !== 'delete') {
+      setDeleteError('Type DELETE to confirm.');
+      return;
+    }
+    if (usesPasswordAuth && !deletePassword) {
+      setDeleteError('Enter your password to verify account deletion.');
+      return;
+    }
+
+    setDeletingAccount(true);
+    const err = await onDeleteAccount(usesPasswordAuth ? deletePassword : undefined);
+    setDeletingAccount(false);
+
+    if (err) {
+      setDeleteError(err);
+    } else {
+      setDeleteModalOpen(false);
+    }
+  };
+
   const entryById = useMemo(() => new Map(entries.map((e) => [e.id, e])), [entries]);
 
   const resolveShelfRef = (ref: string): ResolvedShelfItem | null => {
@@ -247,17 +355,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     if (Array.isArray(profile.shelfIds)) {
       return profile.shelfIds.filter((ref) => Boolean(resolveShelfRef(ref)));
     }
-    return (['book', 'music', 'movie', 'tv'] as MediaType[])
-      .map((type) => {
-        const subset = entries.filter((e) => e.type === type);
-        return (
-          subset.find((e) => e.favorite) ||
-          [...subset].sort((a, b) => (b.rating ?? -1) - (a.rating ?? -1))[0] ||
-          null
-        );
-      })
-      .filter((item): item is MediaEntry => Boolean(item))
-      .map((e) => e.id);
+    return [];
   }, [profile.shelfIds, entries, entryById]);
 
   const shelfItems = useMemo(
@@ -435,7 +533,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         </div>
       )}
 
-      {/* Profile Hero Card */}
+      {/* Profile Hero Card (never shows email) */}
       <section className="profile-hero-card">
         {!editing || !isOwner ? (
           <div className="profile-hero-view">
@@ -475,12 +573,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   <strong>{stats.avg !== null ? formatRating(stats.avg, scale) : '—'}</strong> mean{' '}
                   {scale === 'ten' ? '/10' : '★'}
                 </span>
-                {isOwner && isSignedIn && userEmail && (
-                  <>
-                    <span>·</span>
-                    <span style={{ color: 'var(--ink-muted)' }}>{userEmail}</span>
-                  </>
-                )}
               </div>
             </div>
 
@@ -588,8 +680,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 >
                   <X size={14} /> Cancel
                 </button>
-                <button type="submit" className="primary-btn">
-                  <Check size={14} /> Save Profile
+                <button
+                  type="submit"
+                  className="primary-btn"
+                  disabled={
+                    savingProfile ||
+                    handleCheckStatus === 'taken' ||
+                    handleCheckStatus === 'invalid' ||
+                    handleCheckStatus === 'checking'
+                  }
+                >
+                  {savingProfile ? <Loader2 size={14} className="spin" /> : <Check size={14} />}
+                  Save Profile
                 </button>
               </div>
             </div>
@@ -605,15 +707,39 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 />
               </div>
               <div className="field-group">
-                <label className="field-label">Public Handle (@)</label>
+                <label className="field-label">Unique Username (@)</label>
                 <input
                   className="field-input"
+                  minLength={3}
+                  maxLength={40}
+                  required
                   value={draftHandle}
-                  onChange={(e) =>
-                    setDraftHandle(e.target.value.toLowerCase().replace(/[^a-z0-9._-]/g, ''))
-                  }
+                  onChange={(e) => setDraftHandle(normalizeHandle(e.target.value))}
                   placeholder="username"
                 />
+                {handleCheckMsg && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      fontSize: '0.75rem',
+                      color:
+                        handleCheckStatus === 'available'
+                          ? 'var(--accent-tv)'
+                          : handleCheckStatus === 'taken' || handleCheckStatus === 'invalid'
+                            ? 'var(--heart-fill)'
+                            : 'var(--ink-muted)',
+                    }}
+                  >
+                    {handleCheckStatus === 'checking' && <Loader2 size={11} className="spin" />}
+                    {handleCheckStatus === 'available' && <Check size={11} />}
+                    {(handleCheckStatus === 'taken' || handleCheckStatus === 'invalid') && (
+                      <AlertCircle size={11} />
+                    )}
+                    <span>{handleCheckMsg}</span>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -627,6 +753,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 placeholder="A short note about your taste..."
               />
             </div>
+
+            {profileError && (
+              <div style={{ fontSize: '0.82rem', color: 'var(--heart-fill)' }}>
+                {profileError}
+              </div>
+            )}
           </form>
         )}
       </section>
@@ -760,8 +892,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               fontSize: '0.88rem',
             }}
           >
-            {isOwner ? 'Your shelf is empty.' : 'No items pinned to this shelf yet.'}
-            {isOwner && !editingShelf && (
+            {isOwner
+              ? entries.length === 0
+                ? 'Add some books, albums, movies, or TV shows first — then pin your favorites here.'
+                : 'Your shelf is empty.'
+              : 'No items pinned to this shelf yet.'}
+            {isOwner && entries.length > 0 && !editingShelf && (
               <button
                 type="button"
                 className="quick-step-btn"
@@ -869,7 +1005,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         )}
       </section>
 
-      {/* Public Ratings Showcase ("[User]'s Ratings") — visible to you & anyone searching your profile! */}
+      {/* Public Ratings Showcase ("[User]'s Ratings") */}
       <section className="panel-card" style={{ marginBottom: 20 }}>
         <div
           style={{
@@ -963,7 +1099,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               fontSize: '0.86rem',
             }}
           >
-            No {ratingsCategory === 'all' ? 'ratings' : MEDIA_META[ratingsCategory].plural.toLowerCase()} logged yet.
+            No {ratingsCategory === 'all' ? 'ratings' : MEDIA_META[ratingsCategory].plural.toLowerCase()} yet.
           </div>
         )}
       </section>
@@ -1104,11 +1240,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         </section>
       )}
 
-      {/* Owner-only Library Backup & Tools */}
+      {/* Owner-only Library Backup & Account Management */}
       {isOwner && (
         <section className="panel-card">
           <h3 className="panel-title">
-            <span>Archive Data &amp; Backup</span>
+            <span>Account &amp; Archive Data</span>
             <span
               style={{
                 fontFamily: 'var(--font-mono)',
@@ -1165,17 +1301,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <ImageIcon size={14} /> Fetch Missing Covers
             </button>
 
-            <button type="button" className="icon-btn" onClick={onResetSample}>
-              <RotateCcw size={14} /> Restore Demo Shelf
-            </button>
-
             {!confirmClear ? (
               <button
                 type="button"
                 className="danger-btn"
                 onClick={() => setConfirmClear(true)}
               >
-                <Trash2 size={14} /> Clear All
+                <Trash2 size={14} /> Clear Library
               </button>
             ) : (
               <button
@@ -1191,7 +1323,23 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   setConfirmClear(false);
                 }}
               >
-                Confirm Empty Library
+                Confirm Clear Library
+              </button>
+            )}
+
+            {isSignedIn && (
+              <button
+                type="button"
+                className="danger-btn"
+                style={{ marginLeft: 'auto' }}
+                onClick={() => {
+                  setDeletePassword('');
+                  setDeleteConfirmText('');
+                  setDeleteError('');
+                  setDeleteModalOpen(true);
+                }}
+              >
+                <UserX size={14} /> Delete Account
               </button>
             )}
           </div>
@@ -1202,6 +1350,115 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </div>
           )}
         </section>
+      )}
+
+      {/* Delete Account Confirmation Modal */}
+      {deleteModalOpen && (
+        <div
+          className="backdrop centered"
+          onClick={() => !deletingAccount && setDeleteModalOpen(false)}
+          role="dialog"
+          aria-modal="true"
+        >
+          <form
+            className="modal-card"
+            style={{ maxWidth: 440 }}
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleConfirmDeleteAccount}
+          >
+            <div className="modal-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--heart-fill)' }}>
+                <UserX size={18} />
+                <h2>Delete Coda Account</h2>
+              </div>
+              <button
+                type="button"
+                className="icon-btn square"
+                onClick={() => !deletingAccount && setDeleteModalOpen(false)}
+                aria-label="Close"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="modal-body">
+              <p style={{ margin: 0, fontSize: '0.88rem', color: 'var(--ink-secondary)' }}>
+                This permanently deletes your account, your <strong>@{profile.handle}</strong>{' '}
+                username, your shelf, and all <strong>{entries.length}</strong> saved ratings.
+                This cannot be undone.
+              </p>
+
+              {usesPasswordAuth ? (
+                <div className="field-group">
+                  <label className="field-label">Confirm your password</label>
+                  <input
+                    type="password"
+                    required
+                    className="field-input"
+                    placeholder="Enter your account password"
+                    value={deletePassword}
+                    onChange={(e) => setDeletePassword(e.target.value)}
+                  />
+                </div>
+              ) : (
+                <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--ink-muted)' }}>
+                  You&apos;ll be asked to quickly verify with Google before deletion completes.
+                </p>
+              )}
+
+              <div className="field-group">
+                <label className="field-label">
+                  Type <strong>DELETE</strong> to confirm
+                </label>
+                <input
+                  required
+                  className="field-input"
+                  placeholder="DELETE"
+                  value={deleteConfirmText}
+                  onChange={(e) => setDeleteConfirmText(e.target.value)}
+                />
+              </div>
+
+              {deleteError && (
+                <div
+                  style={{
+                    fontSize: '0.82rem',
+                    color: 'var(--heart-fill)',
+                    background: 'rgba(194, 59, 59, 0.09)',
+                    padding: '8px 11px',
+                    borderRadius: 8,
+                  }}
+                >
+                  {deleteError}
+                </div>
+              )}
+            </div>
+
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="icon-btn"
+                disabled={deletingAccount}
+                onClick={() => setDeleteModalOpen(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="danger-btn"
+                style={{
+                  background: 'var(--heart-fill)',
+                  color: '#fff',
+                  borderColor: 'var(--heart-fill)',
+                }}
+                disabled={deletingAccount}
+              >
+                {deletingAccount && <Loader2 size={14} className="spin" />}
+                {usesPasswordAuth ? 'Permanently Delete' : 'Verify & Delete Account'}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   );

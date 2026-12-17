@@ -44,6 +44,15 @@ rules_version = '2';
 //   - itunesCollectionId: number | null (optional, >= 0 when non-null)
 //   - subtitleMeta: string | null (optional, <= 160 chars)
 //
+// Collection: usernames
+// Document ID: {handle} (normalized lowercase username, 3..40 chars, ^[a-z0-9._-]+$)
+// Access: Public get (availability checks only; list denied), authenticated
+//   create for self, no in-place update, owner-only delete.
+//   NO PII is permitted in this document.
+// Fields:
+//   - uid: string (required, immutable, must equal request.auth.uid, 1..128 chars)
+//   - updatedAt: number | timestamp (required, >= 0 if number) - reservation timestamp
+//
 // ===============================================================
 
 service cloud.firestore {
@@ -225,6 +234,13 @@ service cloud.firestore {
           (data.subtitleMeta is string && data.subtitleMeta.size() <= 160));
     }
 
+    function isValidUsernameReservation(data) {
+      return hasOnlyAllowedFields(['uid', 'updatedAt']) &&
+        hasRequiredFields(['uid', 'updatedAt']) &&
+        data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        ((data.updatedAt is number && data.updatedAt >= 0) || data.updatedAt is timestamp);
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -250,6 +266,18 @@ service cloud.firestore {
           isValidEntry(request.resource.data, entryId);
         allow delete: if isOwner(uid);
       }
+    }
+
+    // Globally unique username reservations (point lookup only; no listing or overwrite)
+    match /usernames/{handle} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if isAuthenticated() &&
+        handle.matches('^[a-z0-9._-]{3,40}$') &&
+        request.resource.data.uid == request.auth.uid &&
+        isValidUsernameReservation(request.resource.data);
+      allow update: if false;
+      allow delete: if isAuthenticated() && resource.data.uid == request.auth.uid;
     }
 
     // Default deny on all other paths

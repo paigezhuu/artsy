@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, signOut, User as FirebaseUser } from 'firebase/auth';
+import {
+  EmailAuthProvider,
+  deleteUser,
+  onAuthStateChanged,
+  reauthenticateWithCredential,
+  reauthenticateWithPopup,
+  signOut,
+  User as FirebaseUser,
+} from 'firebase/auth';
 import {
   Search,
   X,
@@ -14,16 +22,20 @@ import {
   Users,
   Cloud,
 } from 'lucide-react';
-import { auth } from './lib/firebase';
+import { auth, googleProvider } from './lib/firebase';
 import {
   PublicProfileRecord,
+  deleteAllCloudUserData,
   deleteCloudEntry,
+  ensureUsernameReserved,
   fetchPublicEntries,
   fetchPublicProfileByHandle,
   getCloudProfile,
+  pickAvailableHandle,
   replaceCloudEntries,
   saveCloudEntry,
   saveCloudProfile,
+  saveCloudProfileWithUniqueHandle,
   subscribeToCloudEntries,
   subscribeToCloudProfile,
 } from './services/cloudService';
@@ -49,7 +61,6 @@ import {
   saveRatingScale,
   saveTheme,
 } from './utils/storage';
-import { SEED_ENTRIES } from './data/seedData';
 import { resolveCoverForEntry } from './services/lookupService';
 import { ArchiveGrid } from './components/ArchiveGrid';
 import { CatalogTable } from './components/CatalogTable';
@@ -65,9 +76,6 @@ interface PendingSignupContext {
   isNewAccount: boolean;
   displayName?: string;
   handle?: string;
-  syncLocalEntries: boolean;
-  localSnapshot: MediaEntry[];
-  localProfileSnapshot: UserProfile;
 }
 
 export default function App() {
@@ -151,55 +159,50 @@ export default function App() {
       setAuthReady(true);
 
       if (!user) {
-        // Signed out -> restore local browser library
         setEntries(loadEntries());
         setProfile(loadProfile());
         return;
       }
 
-      // Signed in -> initialize cloud profile if first time, then attach live listeners
       try {
         const existingCloudProfile = await getCloudProfile(user.uid);
         const pending = pendingSignupRef.current;
         pendingSignupRef.current = null;
 
         if (!existingCloudProfile) {
+          // Brand new account: ALWAYS starts completely empty (0 ratings, empty shelf, unique @handle)
           const fallbackName =
             pending?.displayName ||
             user.displayName ||
             user.email?.split('@')[0] ||
             'Listener';
-          const fallbackHandle =
-            pending?.handle ||
-            fallbackName
-              .toLowerCase()
-              .replace(/[^a-z0-9._-]/g, '')
-              .slice(0, 24) ||
-            `user${user.uid.slice(0, 5)}`;
+
+          const uniqueHandle = await pickAvailableHandle(
+            pending?.handle || fallbackName,
+            user.uid
+          );
 
           const initialProfile: UserProfile = {
-            ...DEFAULT_PROFILE,
             name: fallbackName,
-            handle: fallbackHandle,
-            bio: pending?.localProfileSnapshot?.bio || DEFAULT_PROFILE.bio,
-            avatarUrl: user.photoURL || pending?.localProfileSnapshot?.avatarUrl,
-            avatarColor:
-              pending?.localProfileSnapshot?.avatarColor || DEFAULT_PROFILE.avatarColor,
-            shelfIds: pending?.syncLocalEntries
-              ? pending.localProfileSnapshot?.shelfIds
-              : [],
+            handle: uniqueHandle,
+            bio: '',
+            avatarUrl: user.photoURL || undefined,
+            avatarColor: DEFAULT_PROFILE.avatarColor,
+            shelfIds: [],
           };
 
-          const seedToUpload = pending?.syncLocalEntries ? pending.localSnapshot : [];
-          await saveCloudProfile(user.uid, initialProfile, seedToUpload.length);
-          if (seedToUpload.length > 0) {
-            await replaceCloudEntries(user.uid, seedToUpload);
-          }
-          setProfile(initialProfile);
-          setEntries(seedToUpload);
+          const savedProfile = await saveCloudProfileWithUniqueHandle(
+            user.uid,
+            initialProfile,
+            0
+          );
+          setProfile(savedProfile);
+          setEntries([]);
+        } else {
+          // Ensure pre-existing accounts have their handle reserved in `usernames/{handle}`
+          ensureUsernameReserved(user.uid, existingCloudProfile.handle).catch(() => {});
         }
 
-        // Subscribe to real-time updates from Firestore
         unsubProfile = subscribeToCloudProfile(
           user.uid,
           (cloudProf) => {
@@ -210,7 +213,7 @@ export default function App() {
                 bio: cloudProf.bio,
                 avatarUrl: cloudProf.avatarUrl,
                 avatarColor: cloudProf.avatarColor,
-                shelfIds: cloudProf.shelfIds,
+                shelfIds: cloudProf.shelfIds ?? [],
               });
             }
           },
@@ -226,7 +229,7 @@ export default function App() {
         );
       } catch (err) {
         console.error('Cloud initialization error:', err);
-        showToast('Could not connect to cloud sync — check console');
+        showToast('Could not connect to cloud sync — please refresh');
       }
     });
 
@@ -458,7 +461,6 @@ export default function App() {
     };
   }, [entries, category]);
 
-  // Write handlers (persist to Firestore when signed in, or localStorage when signed out)
   const syncCountIfSignedIn = (nextCount: number) => {
     if (authUser) {
       saveCloudProfile(authUser.uid, profile, nextCount).catch(console.error);
@@ -500,8 +502,7 @@ export default function App() {
   const handleToggleFavorite = (id: string) => {
     const target = entries.find((e) => e.id === id);
     if (!target) return;
-    const updated = { ...target, favorite: !target.favorite };
-    handleUpdateEntry(updated);
+    handleUpdateEntry({ ...target, favorite: !target.favorite });
   };
 
   const handleDeleteEntry = (id: string) => {
@@ -516,15 +517,33 @@ export default function App() {
     if (target) showToast(`Removed "${target.title}"`);
   };
 
-  const handleUpdateProfile = (next: UserProfile, silent?: boolean) => {
-    setProfile(next);
+  const handleUpdateProfile = async (
+    next: UserProfile,
+    silent?: boolean
+  ): Promise<string | null> => {
     if (authUser) {
-      saveCloudProfile(authUser.uid, next, entries.length).catch((err) => {
+      try {
+        const saved = await saveCloudProfileWithUniqueHandle(
+          authUser.uid,
+          next,
+          entries.length,
+          profile.handle
+        );
+        setProfile(saved);
+        if (!silent) showToast('Profile updated');
+        return null;
+      } catch (err: any) {
+        if (err?.message === 'HANDLE_TAKEN') {
+          return `Username @${next.handle} is already taken. Please pick another one.`;
+        }
         console.error('Failed to update cloud profile:', err);
-        showToast('Could not save profile to cloud');
-      });
+        return err?.message || 'Could not save profile to cloud.';
+      }
     }
+
+    setProfile(next);
     if (!silent) showToast('Profile updated');
+    return null;
   };
 
   const handleImport = async (
@@ -543,9 +562,12 @@ export default function App() {
     }
 
     setEntries(nextEntries);
-    const nextProfile = importedProfile && mode === 'replace' ? importedProfile : profile;
+    const nextProfile =
+      importedProfile && mode === 'replace'
+        ? { ...importedProfile, handle: profile.handle }
+        : profile;
     if (importedProfile && mode === 'replace') {
-      setProfile(importedProfile);
+      setProfile(nextProfile);
     }
 
     if (authUser) {
@@ -564,16 +586,6 @@ export default function App() {
     );
   };
 
-  const handleResetSample = async () => {
-    attemptedCoverIdsRef.current.clear();
-    setEntries(SEED_ENTRIES);
-    if (authUser) {
-      await replaceCloudEntries(authUser.uid, SEED_ENTRIES).catch(console.error);
-      syncCountIfSignedIn(SEED_ENTRIES.length);
-    }
-    showToast('Restored starter shelf');
-  };
-
   const handleClearAll = async () => {
     setEntries([]);
     if (authUser) {
@@ -589,6 +601,59 @@ export default function App() {
     setViewedEntries([]);
     setViewMode('grid');
     showToast('Signed out');
+  };
+
+  const usesPasswordAuth = useMemo(() => {
+    if (!authUser) return false;
+    return authUser.providerData.some((p) => p.providerId === 'password');
+  }, [authUser]);
+
+  const handleDeleteAccount = async (password?: string): Promise<string | null> => {
+    const user = auth.currentUser;
+    if (!user) return 'You are not signed in.';
+
+    try {
+      // 1. Re-authenticate first so Firebase Auth permits permanent account deletion
+      if (usesPasswordAuth) {
+        if (!user.email || !password) {
+          return 'Please enter your password to confirm deletion.';
+        }
+        const cred = EmailAuthProvider.credential(user.email, password);
+        await reauthenticateWithCredential(user, cred);
+      } else {
+        await reauthenticateWithPopup(user, googleProvider);
+      }
+
+      // 2. Delete all Firestore entries, public profile, and release unique username
+      await deleteAllCloudUserData(user.uid, profile.handle);
+
+      // 3. Permanently delete Firebase Auth user
+      await deleteUser(user);
+
+      // 4. Reset local state cleanly
+      saveEntries([]);
+      saveProfile(DEFAULT_PROFILE);
+      setEntries([]);
+      setProfile(DEFAULT_PROFILE);
+      setViewedProfile(null);
+      setViewedEntries([]);
+      setViewMode('grid');
+      showToast('Your account has been permanently deleted');
+      return null;
+    } catch (err: any) {
+      console.error('Account deletion failed:', err);
+      switch (err?.code) {
+        case 'auth/wrong-password':
+        case 'auth/invalid-credential':
+          return 'Incorrect password. Please try again.';
+        case 'auth/popup-closed-by-user':
+          return 'Google verification popup was closed. Please try again.';
+        case 'auth/requires-recent-login':
+          return 'Please sign out and sign back in, then try deleting again.';
+        default:
+          return err?.message || 'Could not delete account right now. Please try again.';
+      }
+    }
   };
 
   const handleCopyProfileLink = (targetHandle: string) => {
@@ -878,7 +943,8 @@ export default function App() {
                 scale={scale}
                 isOwner={!viewedProfile}
                 isSignedIn={Boolean(authUser)}
-                userEmail={authUser?.email}
+                currentUid={authUser?.uid}
+                usesPasswordAuth={usesPasswordAuth}
                 onBackToMine={() => {
                   setViewedProfile(null);
                   setViewedEntries([]);
@@ -889,6 +955,7 @@ export default function App() {
                 }}
                 onOpenAuth={(mode = 'signin') => setAuthModalMode(mode)}
                 onSignOut={handleSignOut}
+                onDeleteAccount={handleDeleteAccount}
                 onCopyProfileLink={() =>
                   handleCopyProfileLink((viewedProfile || profile).handle)
                 }
@@ -896,7 +963,6 @@ export default function App() {
                 onSelectEntry={(entry) => setSelectedId(entry.id)}
                 onImport={handleImport}
                 onFetchAllCovers={() => hydrateMissingCovers(entries, true)}
-                onResetSample={handleResetSample}
                 onClearAll={handleClearAll}
               />
             )
@@ -973,11 +1039,13 @@ export default function App() {
               {filteredEntries.length === 0 ? (
                 <div className="empty-state">
                   <BookOpen size={28} color="var(--ink-muted)" />
-                  <h3>Nothing matches this shelf</h3>
+                  <h3>
+                    {hasActiveFilters ? 'Nothing matches this filter' : 'Your Coda shelf is empty'}
+                  </h3>
                   <p>
                     {hasActiveFilters
                       ? 'Try clearing a filter or search term, or add a new title.'
-                      : 'Start building your Coda shelf by searching for your first book, album, movie, or TV show.'}
+                      : 'Start building your collection by searching for your first book, album, movie, or TV show.'}
                   </p>
                   <div style={{ display: 'flex', justifyContent: 'center', gap: 10 }}>
                     {hasActiveFilters && (
@@ -1055,17 +1123,12 @@ export default function App() {
       {authModalMode && (
         <AuthModal
           defaultMode={authModalMode}
-          localEntryCount={entries.length}
           onClose={() => setAuthModalMode(null)}
           onAuthSuccess={(opts) => {
-            pendingSignupRef.current = {
-              ...opts,
-              localSnapshot: entries,
-              localProfileSnapshot: profile,
-            };
+            pendingSignupRef.current = opts;
             showToast(
               opts.isNewAccount
-                ? 'Welcome to Coda! Syncing your cloud account...'
+                ? 'Welcome to Coda! Setting up your fresh account...'
                 : 'Signed in — synced with cloud'
             );
           }}

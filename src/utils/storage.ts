@@ -11,10 +11,11 @@ const SCALE_KEY = 'coda_rating_scale_v1';
 export type ThemeMode = 'paper' | 'darkroom';
 
 export const DEFAULT_PROFILE: UserProfile = {
-  name: 'Alex',
-  handle: 'alex',
-  bio: 'Tracking books, albums, movies, and TV shows worth remembering.',
+  name: 'Guest',
+  handle: 'guest',
+  bio: '',
   avatarColor: '#2B50A1',
+  shelfIds: [],
 };
 
 function normalizeEntry(
@@ -60,12 +61,10 @@ export function loadEntries(): MediaEntry[] {
     const raw =
       localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
     if (!raw) {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(SEED_ENTRIES));
-      localStorage.setItem(CLEAR_NOTES_MIGRATION_KEY, 'done');
-      return SEED_ENTRIES;
+      return [];
     }
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return SEED_ENTRIES;
+    if (!Array.isArray(parsed)) return [];
 
     const shouldClearNotes = !localStorage.getItem(CLEAR_NOTES_MIGRATION_KEY);
     const seedById = new Map(SEED_ENTRIES.map((e) => [e.id, e]));
@@ -85,7 +84,7 @@ export function loadEntries(): MediaEntry[] {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(migrated));
     return migrated;
   } catch {
-    return SEED_ENTRIES;
+    return [];
   }
 }
 
