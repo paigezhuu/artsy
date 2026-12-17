@@ -1,0 +1,260 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Coda Personal Media Archive
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: users
+// Document ID: {uid} (matches Firebase Auth request.auth.uid)
+// Access: Public read (for profile search & viewing), owner-only write/delete.
+//   NO PII (email, phone, private settings) is permitted in this document.
+// Fields:
+//   - uid: string (required, immutable, must equal {uid}, 1..128 chars)
+//   - name: string (required, 1..80 chars) - public display name
+//   - nameLower: string (required, 1..80 chars) - lowercase name for search
+//   - handle: string (required, 1..40 chars) - public handle
+//   - handleLower: string (required, 1..40 chars) - lowercase handle for search
+//   - bio: string (required, 0..300 chars) - public bio
+//   - avatarUrl: string | null (optional, <= 300000 chars, http(s)/data:image/empty)
+//   - avatarColor: string (required, 1..24 chars) - fallback swatch color
+//   - shelfIds: list<string> | null (optional, <= 50 items) - pinned shelf item refs
+//   - entryCount: number (optional, 0..100000) - denormalized public archive count
+//   - updatedAt: number | timestamp (required, >= 0 if number) - last profile update
+//
+// Collection: users/{uid}/entries
+// Document ID: {entryId} (client-generated entry ID, 1..128 chars)
+// Access: Public read (for browsing a user's ratings & album tracklists),
+//   owner-only write/delete.
+// Fields:
+//   - id: string (required, immutable, must equal {entryId}, 1..128 chars)
+//   - type: string (required, enum: 'book' | 'music' | 'movie' | 'tv')
+//   - title: string (required, 1..200 chars)
+//   - creator: string (required, 0..200 chars) - author/artist/director/network
+//   - year: number | null (required, -5000..3000 when non-null)
+//   - rating: number | null (required, 0.5..5.0 when non-null)
+//   - favorite: bool (required)
+//   - addedAt: number (required, >= 0, epoch ms)
+//   - coverSeed: number (required)
+//   - notes: string (required, 0..5000 chars)
+//   - coverUrl: string | null (optional, <= 300000 chars, http(s)/data:image/empty)
+//   - tracks: list<map> | null (optional, <= 200 items, AlbumTrack objects)
+//   - deezerAlbumId: number | null (optional, >= 0 when non-null)
+//   - itunesCollectionId: number | null (optional, >= 0 when non-null)
+//   - subtitleMeta: string | null (optional, <= 160 chars)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is from an authenticated user
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the target userId path
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Ensure uid field matches the authenticated user on create
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure uid field is not modified on update
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    // Validate required fields exist on the resulting document
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Enforce strict schema — reject extraneous or undefined fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Ensure specified fields were not modified on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate image URL or inline image data URL (or empty string) in O(1) time
+    function isValidImageUrlOrEmpty(val, maxLen) {
+      return val is string &&
+        val.size() <= maxLen &&
+        (val == '' ||
+         (val.size() >= 8 && val[0:8] == 'https://') ||
+         (val.size() >= 7 && val[0:7] == 'http://') ||
+         (val.size() >= 11 && val[0:11] == 'data:image/'));
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidUserProfile(data, uid) {
+      return hasOnlyAllowedFields([
+          'uid',
+          'name',
+          'nameLower',
+          'handle',
+          'handleLower',
+          'bio',
+          'avatarUrl',
+          'avatarColor',
+          'shelfIds',
+          'entryCount',
+          'updatedAt'
+        ]) &&
+        hasRequiredFields([
+          'uid',
+          'name',
+          'nameLower',
+          'handle',
+          'handleLower',
+          'bio',
+          'avatarColor',
+          'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == uid && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.nameLower is string && data.nameLower.size() >= 1 && data.nameLower.size() <= 80 &&
+        data.handle is string && data.handle.size() >= 1 && data.handle.size() <= 40 &&
+        data.handleLower is string && data.handleLower.size() >= 1 && data.handleLower.size() <= 40 &&
+        data.bio is string && data.bio.size() <= 300 &&
+        data.avatarColor is string && data.avatarColor.size() >= 1 && data.avatarColor.size() <= 24 &&
+        ((data.updatedAt is number && data.updatedAt >= 0) || data.updatedAt is timestamp) &&
+        (!('avatarUrl' in data) ||
+          data.avatarUrl == null ||
+          isValidImageUrlOrEmpty(data.avatarUrl, 300000)) &&
+        (!('shelfIds' in data) ||
+          data.shelfIds == null ||
+          (data.shelfIds is list &&
+            data.shelfIds.size() <= 50 &&
+            (data.shelfIds.size() == 0 ||
+              (data.shelfIds[0] is string &&
+                data.shelfIds[0].size() >= 1 &&
+                data.shelfIds[0].size() <= 200)))) &&
+        (!('entryCount' in data) ||
+          (data.entryCount is number && data.entryCount >= 0 && data.entryCount <= 100000));
+    }
+
+    function isValidTrack(track) {
+      return track is map &&
+        track.keys().hasOnly(['id', 'number', 'title', 'durationSec', 'rating', 'favorite']) &&
+        track.keys().hasAll(['id', 'number', 'title', 'rating']) &&
+        track.id is string && track.id.size() >= 1 && track.id.size() <= 128 &&
+        track.number is number && track.number >= 0 && track.number <= 1000 &&
+        track.title is string && track.title.size() >= 1 && track.title.size() <= 300 &&
+        (!('durationSec' in track) ||
+          track.durationSec == null ||
+          (track.durationSec is number && track.durationSec >= 0 && track.durationSec <= 86400)) &&
+        (track.rating == null ||
+          (track.rating is number && track.rating >= 0.5 && track.rating <= 5.0)) &&
+        (!('favorite' in track) || track.favorite is bool);
+    }
+
+    function isValidEntry(data, entryId) {
+      return hasOnlyAllowedFields([
+          'id',
+          'type',
+          'title',
+          'creator',
+          'year',
+          'rating',
+          'favorite',
+          'addedAt',
+          'coverSeed',
+          'notes',
+          'coverUrl',
+          'tracks',
+          'deezerAlbumId',
+          'itunesCollectionId',
+          'subtitleMeta'
+        ]) &&
+        hasRequiredFields([
+          'id',
+          'type',
+          'title',
+          'creator',
+          'year',
+          'rating',
+          'favorite',
+          'addedAt',
+          'coverSeed',
+          'notes'
+        ]) &&
+        data.id is string && data.id == entryId && data.id.size() >= 1 && data.id.size() <= 128 &&
+        data.type is string && data.type in ['book', 'music', 'movie', 'tv'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.creator is string && data.creator.size() <= 200 &&
+        (data.year == null || (data.year is number && data.year >= -5000 && data.year <= 3000)) &&
+        (data.rating == null || (data.rating is number && data.rating >= 0.5 && data.rating <= 5.0)) &&
+        data.favorite is bool &&
+        data.addedAt is number && data.addedAt >= 0 &&
+        data.coverSeed is number &&
+        data.notes is string && data.notes.size() <= 5000 &&
+        (!('coverUrl' in data) ||
+          data.coverUrl == null ||
+          isValidImageUrlOrEmpty(data.coverUrl, 300000)) &&
+        (!('tracks' in data) ||
+          data.tracks == null ||
+          (data.tracks is list &&
+            data.tracks.size() <= 200 &&
+            (data.tracks.size() == 0 || isValidTrack(data.tracks[0])))) &&
+        (!('deezerAlbumId' in data) ||
+          data.deezerAlbumId == null ||
+          (data.deezerAlbumId is number && data.deezerAlbumId >= 0)) &&
+        (!('itunesCollectionId' in data) ||
+          data.itunesCollectionId == null ||
+          (data.itunesCollectionId is number && data.itunesCollectionId >= 0)) &&
+        (!('subtitleMeta' in data) ||
+          data.subtitleMeta == null ||
+          (data.subtitleMeta is string && data.subtitleMeta.size() <= 160));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Public user profiles (explicitly public-readable; no PII allowed)
+    match /users/{uid} {
+      allow read: if true;
+      allow create: if isOwner(uid) &&
+        uidUnchanged() &&
+        isValidUserProfile(request.resource.data, uid);
+      allow update: if isOwner(uid) &&
+        uidNotModified() &&
+        isValidUserProfile(request.resource.data, uid);
+      allow delete: if isOwner(uid);
+
+      // Public rated media archive entries for a user
+      match /entries/{entryId} {
+        allow read: if true;
+        allow create: if isOwner(uid) &&
+          isValidEntry(request.resource.data, entryId);
+        allow update: if isOwner(uid) &&
+          areImmutableFieldsUnchanged(['id']) &&
+          isValidEntry(request.resource.data, entryId);
+        allow delete: if isOwner(uid);
+      }
+    }
+
+    // Default deny on all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
