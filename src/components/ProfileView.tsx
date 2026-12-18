@@ -29,6 +29,7 @@ import {
   UserPlus,
   UserCheck,
   Clock,
+  LayoutGrid,
 } from 'lucide-react';
 import {
   AlbumTrack,
@@ -42,12 +43,14 @@ import {
   parseSongShelfRef,
 } from '../types';
 import {
+  BoardRecord,
   PublicProfileRecord,
   isHandleAvailable,
   normalizeHandle,
   validateHandleFormat,
 } from '../services/cloudService';
 import { FriendRelation } from './PeopleModal';
+import { BoardPreviewCard } from './BoardsView';
 import { exportArchiveToJson, parseImportedEntries } from '../utils/storage';
 import { MediaCover } from './MediaCover';
 import { StarRating } from './StarRating';
@@ -55,6 +58,7 @@ import { StarRating } from './StarRating';
 interface ProfileViewProps {
   profile: UserProfile;
   entries: MediaEntry[];
+  boards: BoardRecord[];
   friendsList: PublicProfileRecord[];
   friendRelation?: FriendRelation;
   scale: RatingScale;
@@ -65,6 +69,8 @@ interface ProfileViewProps {
   onBackToMine?: () => void;
   onOpenAuth: (mode?: 'signin' | 'signup') => void;
   onOpenPeople?: (tab?: 'friends' | 'requests' | 'find') => void;
+  onOpenBoard: (board: BoardRecord) => void;
+  onManageBoards?: () => void;
   onSelectFriend?: (friend: PublicProfileRecord) => void;
   onSendFriendRequest?: () => Promise<void>;
   onAcceptFriendRequest?: () => Promise<void>;
@@ -118,6 +124,7 @@ function formatPossessive(name: string, noun: string): string {
 export const ProfileView: React.FC<ProfileViewProps> = ({
   profile,
   entries,
+  boards,
   friendsList,
   friendRelation = 'none',
   scale,
@@ -128,6 +135,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onBackToMine,
   onOpenAuth,
   onOpenPeople,
+  onOpenBoard,
+  onManageBoards,
   onSelectFriend,
   onSendFriendRequest,
   onAcceptFriendRequest,
@@ -1147,6 +1156,54 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       </section>
 
       {/* Public Ratings Showcase ("[User]'s Ratings") */}
+      {/* Public Boards showcased on Profile */}
+      {(boards.length > 0 || (isOwner && isSignedIn)) && (
+        <section className="panel-card" style={{ marginBottom: 20 }}>
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              marginBottom: 16,
+            }}
+          >
+            <h3 className="panel-title" style={{ margin: 0 }}>
+              <span>{formatPossessive(profile.name, 'Boards')}</span>
+            </h3>
+            {isOwner && onManageBoards && (
+              <button type="button" className="icon-btn" onClick={onManageBoards}>
+                <LayoutGrid size={13} /> Manage Boards
+              </button>
+            )}
+          </div>
+
+          {boards.length > 0 ? (
+            <div className="boards-grid compact">
+              {boards.map((board) => (
+                <BoardPreviewCard
+                  key={board.id}
+                  board={board}
+                  onClick={() => onOpenBoard(board)}
+                />
+              ))}
+            </div>
+          ) : (
+            <div
+              style={{
+                textAlign: 'center',
+                padding: '22px 14px',
+                color: 'var(--ink-muted)',
+                fontSize: '0.84rem',
+              }}
+            >
+              No public boards pinned to your profile yet. Create a public board and enable “Show on my profile” to showcase it here.
+            </div>
+          )}
+        </section>
+      )}
+
       <section className="panel-card" style={{ marginBottom: 20 }}>
         <div
           style={{

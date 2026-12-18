@@ -2,20 +2,18 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   BookOpen,
-  Disc3,
-  Film,
+  Check,
   Heart,
-  Link2,
   Loader2,
   MessageCircle,
   Music,
+  PenLine,
   Plus,
-  Search,
   Send,
   Sparkles,
+  Star,
   Trash2,
-  Tv,
-  X,
+  Users,
 } from 'lucide-react';
 import {
   MEDIA_META,
@@ -24,21 +22,19 @@ import {
   RatingScale,
   UserProfile,
   formatRating,
+  isMediaInLibrary,
 } from '../types';
 import {
   AttachedPostMedia,
   FeedMediaFocus,
-  FeedPostKind,
   FeedPostRecord,
   PostCommentRecord,
   PublicProfileRecord,
   addPostComment,
-  createFeedPost,
   deleteFeedPost,
   deletePostComment,
   subscribeToPostComments,
 } from '../services/cloudService';
-import { searchMediaOnline, searchSongsOnline } from '../services/lookupService';
 import { MediaCover } from './MediaCover';
 
 interface FeedViewProps {
@@ -46,7 +42,7 @@ interface FeedViewProps {
   entries: MediaEntry[];
   profile: UserProfile;
   profilesMap: Map<string, PublicProfileRecord>;
-  friendUids: Set<string>;
+  friendCount: number;
   currentUid?: string;
   scale: RatingScale;
   searchQuery: string;
@@ -56,6 +52,8 @@ interface FeedViewProps {
   onOpenShelf: (category?: 'all' | MediaType) => void;
   onSelectEntry: (entry: MediaEntry) => void;
   onOpenAddModal: () => void;
+  onOpenComposer: () => void;
+  onOpenFindFriends: () => void;
   onAddAttachedToLibrary: (media: AttachedPostMedia) => void;
   onSelectProfile: (profile: PublicProfileRecord) => void;
   onToggleLike: (post: FeedPostRecord) => Promise<void>;
@@ -63,32 +61,7 @@ interface FeedViewProps {
   onNotify: (message: string) => void;
 }
 
-type FeedFilter = 'all' | 'rec_request' | 'post' | 'friends';
-type LinkSearchKind = 'book' | 'song' | 'music' | 'movie' | 'tv';
-type LinkTab = 'search' | 'shelf';
-
-const MEDIA_FOCUS_OPTIONS: { value: FeedMediaFocus; label: string }[] = [
-  { value: 'any', label: 'Any' },
-  { value: 'book', label: 'Books' },
-  { value: 'music', label: 'Music' },
-  { value: 'movie', label: 'Movies' },
-  { value: 'tv', label: 'TV Shows' },
-];
-
-const LINK_SEARCH_KINDS: {
-  value: LinkSearchKind;
-  label: string;
-  placeholder: string;
-  icon: React.ReactNode;
-}[] = [
-  { value: 'book', label: 'Book', placeholder: 'Search books or authors...', icon: <BookOpen size={12} /> },
-  { value: 'song', label: 'Song', placeholder: 'Search songs or artists...', icon: <Music size={12} /> },
-  { value: 'music', label: 'Album', placeholder: 'Search albums or EPs...', icon: <Disc3 size={12} /> },
-  { value: 'movie', label: 'Movie', placeholder: 'Search movies...', icon: <Film size={12} /> },
-  { value: 'tv', label: 'TV Show', placeholder: 'Search TV shows...', icon: <Tv size={12} /> },
-];
-
-const MAX_LINKED_MEDIA = 4;
+type FeedFilter = 'all' | 'rating' | 'post' | 'rec_request';
 
 function formatRelativeTime(ts: number): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
@@ -119,16 +92,13 @@ function focusLabel(focus: FeedMediaFocus): string {
   return 'Looking for TV Recs';
 }
 
-function seedFromString(input: string): number {
-  let hash = 7;
-  for (let i = 0; i < input.length; i++) {
-    hash = (hash * 31 + input.charCodeAt(i)) % 997;
+function ratingActionLabel(media: AttachedPostMedia | null): string {
+  const kindWord = media ? MEDIA_META[media.type].label.toLowerCase() : 'title';
+  const article = /^[aeiou]/i.test(kindWord) ? 'an' : 'a';
+  if (media && media.rating !== null) {
+    return `added & rated ${article} ${kindWord}`;
   }
-  return Math.max(1, hash);
-}
-
-function mediaKey(item: AttachedPostMedia): string {
-  return `${item.type}::${item.isSong ? 'song' : 'work'}::${item.title.toLowerCase()}::${item.creator.toLowerCase()}`;
+  return `added ${article} ${kindWord} to their shelf`;
 }
 
 interface PostCommentsThreadProps {
@@ -215,7 +185,7 @@ const PostCommentsThread: React.FC<PostCommentsThreadProps> = ({
         </div>
       ) : comments.length === 0 ? (
         <div className="feed-comments-empty">
-          No comments yet. Be the first to reply or drop a recommendation.
+          No comments yet. Be the first to reply.
         </div>
       ) : (
         <div className="feed-comments-list">
@@ -320,7 +290,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
   entries,
   profile,
   profilesMap,
-  friendUids,
+  friendCount,
   currentUid,
   scale,
   searchQuery,
@@ -330,27 +300,14 @@ export const FeedView: React.FC<FeedViewProps> = ({
   onOpenShelf,
   onSelectEntry,
   onOpenAddModal,
+  onOpenComposer,
+  onOpenFindFriends,
   onAddAttachedToLibrary,
   onSelectProfile,
   onToggleLike,
   onOpenAuth,
   onNotify,
 }) => {
-  const [composerKind, setComposerKind] = useState<FeedPostKind>('post');
-  const [mediaFocus, setMediaFocus] = useState<FeedMediaFocus>('any');
-  const [postText, setPostText] = useState('');
-  const [linkedMedia, setLinkedMedia] = useState<AttachedPostMedia[]>([]);
-
-  // Media Linker Panel State (supports live Catalog Search + My Shelf including individual songs)
-  const [linkerOpen, setLinkerOpen] = useState(false);
-  const [linkerTab, setLinkerTab] = useState<LinkTab>('search');
-  const [linkSearchKind, setLinkSearchKind] = useState<LinkSearchKind>('book');
-  const [linkQuery, setLinkQuery] = useState('');
-  const [searchResults, setSearchResults] = useState<AttachedPostMedia[]>([]);
-  const [searchingCatalog, setSearchingCatalog] = useState(false);
-  const [shelfFilterQuery, setShelfFilterQuery] = useState('');
-
-  const [posting, setPosting] = useState(false);
   const [feedFilter, setFeedFilter] = useState<FeedFilter>('all');
   const [expandedComments, setExpandedComments] = useState<Record<string, boolean>>({});
   const [likingId, setLikingId] = useState<string | null>(null);
@@ -378,81 +335,6 @@ export const FeedView: React.FC<FeedViewProps> = ({
     };
   }, [highlightedPostId, onClearHighlight]);
 
-  // Debounced live catalog search for books, songs, albums, movies, and TV shows
-  useEffect(() => {
-    if (!linkerOpen || linkerTab !== 'search') return;
-    const trimmed = linkQuery.trim();
-    if (trimmed.length < 2) {
-      setSearchResults([]);
-      setSearchingCatalog(false);
-      return;
-    }
-
-    const controller = new AbortController();
-    const timer = window.setTimeout(async () => {
-      setSearchingCatalog(true);
-      try {
-        if (linkSearchKind === 'song') {
-          const songs = await searchSongsOnline(trimmed, controller.signal);
-          if (!controller.signal.aborted) {
-            setSearchResults(
-              songs.map((s) => ({
-                type: 'music',
-                isSong: true,
-                title: s.title,
-                creator: s.creator,
-                albumTitle: s.albumTitle || null,
-                year: s.year,
-                rating: null,
-                coverUrl: s.coverUrl || null,
-                coverSeed: seedFromString(`${s.title}-${s.creator}`),
-                deezerAlbumId: s.deezerAlbumId ?? null,
-                itunesCollectionId: s.itunesCollectionId ?? null,
-              }))
-            );
-          }
-        } else {
-          const items = await searchMediaOnline(
-            linkSearchKind,
-            trimmed,
-            controller.signal
-          );
-          if (!controller.signal.aborted) {
-            setSearchResults(
-              items.map((r) => ({
-                type: r.type,
-                isSong: false,
-                title: r.title,
-                creator: r.creator,
-                albumTitle: null,
-                year: r.year,
-                rating: null,
-                coverUrl: r.coverUrl || null,
-                coverSeed: seedFromString(`${r.title}-${r.creator}`),
-                deezerAlbumId: r.deezerAlbumId ?? null,
-                itunesCollectionId: r.itunesCollectionId ?? null,
-              }))
-            );
-          }
-        }
-      } catch (err: any) {
-        if (err?.name !== 'AbortError') {
-          console.error('Catalog search failed:', err);
-          setSearchResults([]);
-        }
-      } finally {
-        if (!controller.signal.aborted) {
-          setSearchingCatalog(false);
-        }
-      }
-    }, 300);
-
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [linkerOpen, linkerTab, linkSearchKind, linkQuery]);
-
   const counts = useMemo(() => {
     const c = { all: entries.length, book: 0, music: 0, movie: 0, tv: 0 };
     for (const e of entries) c[e.type]++;
@@ -461,94 +343,10 @@ export const FeedView: React.FC<FeedViewProps> = ({
 
   const shelfPreviewEntries = useMemo(() => entries.slice(0, 7), [entries]);
 
-  // Shelf items + individual tracks from logged albums so users can also link rated songs from their shelf
-  const shelfLinkCandidates = useMemo<AttachedPostMedia[]>(() => {
-    const q = shelfFilterQuery.trim().toLowerCase();
-    const list: AttachedPostMedia[] = [];
-
-    for (const e of entries) {
-      const entryMatches =
-        !q ||
-        e.title.toLowerCase().includes(q) ||
-        e.creator.toLowerCase().includes(q) ||
-        MEDIA_META[e.type].label.toLowerCase().includes(q);
-
-      if (entryMatches) {
-        list.push({
-          type: e.type,
-          isSong: false,
-          title: e.title,
-          creator: e.creator,
-          albumTitle: null,
-          year: e.year,
-          rating: e.rating,
-          coverUrl: e.coverUrl || null,
-          coverSeed: e.coverSeed,
-          deezerAlbumId: e.deezerAlbumId ?? null,
-          itunesCollectionId: e.itunesCollectionId ?? null,
-        });
-      }
-
-      if (e.type === 'music' && e.tracks && e.tracks.length > 0) {
-        for (const t of e.tracks) {
-          const trackMatches =
-            q
-              ? t.title.toLowerCase().includes(q) ||
-                e.creator.toLowerCase().includes(q) ||
-                e.title.toLowerCase().includes(q)
-              : Boolean(t.favorite || t.rating !== null);
-          if (trackMatches) {
-            list.push({
-              type: 'music',
-              isSong: true,
-              title: t.title,
-              creator: e.creator,
-              albumTitle: e.title,
-              year: e.year,
-              rating: t.rating,
-              coverUrl: e.coverUrl || null,
-              coverSeed: e.coverSeed,
-              deezerAlbumId: e.deezerAlbumId ?? null,
-              itunesCollectionId: e.itunesCollectionId ?? null,
-            });
-          }
-        }
-      }
-    }
-
-    return list.slice(0, 30);
-  }, [entries, shelfFilterQuery]);
-
-  const linkedKeys = useMemo(
-    () => new Set(linkedMedia.map(mediaKey)),
-    [linkedMedia]
-  );
-
-  const handleToggleLinkMedia = (item: AttachedPostMedia) => {
-    const key = mediaKey(item);
-    if (linkedKeys.has(key)) {
-      setLinkedMedia((prev) => prev.filter((x) => mediaKey(x) !== key));
-      return;
-    }
-    if (linkedMedia.length >= MAX_LINKED_MEDIA) {
-      onNotify(`You can link up to ${MAX_LINKED_MEDIA} items per post`);
-      return;
-    }
-    setLinkedMedia((prev) => [...prev, item]);
-  };
-
   const filteredPosts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return posts.filter((post) => {
-      if (feedFilter === 'rec_request' && post.kind !== 'rec_request') return false;
-      if (feedFilter === 'post' && post.kind !== 'post') return false;
-      if (
-        feedFilter === 'friends' &&
-        post.authorUid !== currentUid &&
-        !friendUids.has(post.authorUid)
-      ) {
-        return false;
-      }
+      if (feedFilter !== 'all' && post.kind !== feedFilter) return false;
       if (q) {
         const author = profilesMap.get(post.authorUid);
         const mediaBits = post.linkedMedia.flatMap((m) => [
@@ -564,45 +362,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
       }
       return true;
     });
-  }, [posts, feedFilter, currentUid, friendUids, searchQuery, profilesMap]);
-
-  const handlePublish = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!currentUid) {
-      onOpenAuth('signin');
-      return;
-    }
-    const clean = postText.trim();
-    if (!clean) return;
-
-    setPosting(true);
-    try {
-      await createFeedPost({
-        authorUid: currentUid,
-        kind: composerKind,
-        mediaFocus: composerKind === 'rec_request' ? mediaFocus : 'any',
-        text: clean,
-        linkedMedia,
-      });
-
-      setPostText('');
-      setLinkedMedia([]);
-      setLinkerOpen(false);
-      setLinkQuery('');
-      setShelfFilterQuery('');
-      setSearchResults([]);
-      onNotify(
-        composerKind === 'rec_request'
-          ? 'Recommendation request posted to the feed'
-          : 'Posted to the community feed'
-      );
-    } catch (err) {
-      console.error('Create post failed:', err);
-      onNotify('Could not publish post — please try again');
-    } finally {
-      setPosting(false);
-    }
-  };
+  }, [posts, feedFilter, searchQuery, profilesMap]);
 
   const handleLikeClick = async (post: FeedPostRecord) => {
     if (!currentUid) {
@@ -631,8 +391,6 @@ export const FeedView: React.FC<FeedViewProps> = ({
   };
 
   const shelfTitle = profile.name ? `${profile.name}'s Shelf` : 'Your Shelf';
-  const activeSearchMeta =
-    LINK_SEARCH_KINDS.find((k) => k.value === linkSearchKind) || LINK_SEARCH_KINDS[0];
 
   return (
     <div className="feed-page">
@@ -722,358 +480,16 @@ export const FeedView: React.FC<FeedViewProps> = ({
         )}
       </section>
 
-      {/* Main Community Feed Column */}
+      {/* Main Friends Feed Column */}
       <div className="feed-column">
-        {/* Post / Ask for Recs Composer */}
-        <section className="feed-composer-card" aria-label="Create a post">
-          <div className="feed-composer-top">
-            <div className="music-subtoggle" role="tablist" aria-label="Post type">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={composerKind === 'post'}
-                className={composerKind === 'post' ? 'active' : ''}
-                onClick={() => setComposerKind('post')}
-              >
-                Post
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={composerKind === 'rec_request'}
-                className={composerKind === 'rec_request' ? 'active' : ''}
-                onClick={() => setComposerKind('rec_request')}
-              >
-                Ask for Recs
-              </button>
-            </div>
-
-            {composerKind === 'rec_request' && (
-              <div className="feed-focus-pills">
-                {MEDIA_FOCUS_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    className={`filter-pill ${mediaFocus === opt.value ? 'active' : ''}`}
-                    onClick={() => setMediaFocus(opt.value)}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {currentUid ? (
-            <form onSubmit={handlePublish} className="feed-composer-form">
-              <textarea
-                className="field-textarea feed-composer-textarea"
-                rows={3}
-                placeholder={
-                  composerKind === 'rec_request'
-                    ? 'Ask the community for recommendations — link a book, song, movie, or show you loved as a reference...'
-                    : 'Share what you just finished, a hot take, or link a book, song, movie, or show...'
-                }
-                value={postText}
-                onChange={(e) => setPostText(e.target.value)}
-                maxLength={1500}
-                disabled={posting}
-              />
-
-              {/* Linked Media Preview List */}
-              {linkedMedia.length > 0 && (
-                <div className="feed-linked-draft-list">
-                  {linkedMedia.map((item) => {
-                    const key = mediaKey(item);
-                    return (
-                      <div key={key} className="feed-attached-preview">
-                        <div style={{ width: 38, flexShrink: 0 }}>
-                          <MediaCover
-                            entry={{
-                              title: item.albumTitle || item.title,
-                              creator: item.creator,
-                              year: item.year,
-                              type: item.type,
-                              coverUrl: item.coverUrl || undefined,
-                              coverSeed: item.coverSeed,
-                            }}
-                            compact
-                            forceAspect="portrait"
-                          />
-                        </div>
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                            <span className={`medium-tag ${item.type}`}>
-                              {item.isSong && <Music size={10} />}
-                              {item.isSong ? 'Song' : MEDIA_META[item.type].label}
-                            </span>
-                            {item.rating !== null && (
-                              <span className="feed-attached-rating">
-                                {formatRating(item.rating, scale)}
-                                {scale === 'ten' ? '/10' : '★'}
-                              </span>
-                            )}
-                          </div>
-                          <div className="feed-attached-title">{item.title}</div>
-                          <div className="feed-attached-sub">
-                            {item.creator}
-                            {item.isSong && item.albumTitle ? ` · ${item.albumTitle}` : ''}
-                            {item.year ? ` · ${item.year}` : ''}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          className="track-icon-btn"
-                          title="Remove linked media"
-                          onClick={() =>
-                            setLinkedMedia((prev) =>
-                              prev.filter((x) => mediaKey(x) !== key)
-                            )
-                          }
-                        >
-                          <X size={14} />
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Rich Media Linker Panel (Search Books/Songs/Albums/Movies/TV + From My Shelf) */}
-              {linkerOpen && (
-                <div className="feed-attach-picker">
-                  <div className="feed-linker-top">
-                    <div className="music-subtoggle" role="tablist" aria-label="Media source">
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={linkerTab === 'search'}
-                        className={linkerTab === 'search' ? 'active' : ''}
-                        onClick={() => setLinkerTab('search')}
-                      >
-                        Search Catalog
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={linkerTab === 'shelf'}
-                        className={linkerTab === 'shelf' ? 'active' : ''}
-                        onClick={() => setLinkerTab('shelf')}
-                      >
-                        My Shelf ({entries.length})
-                      </button>
-                    </div>
-
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <span className="feed-count-label">
-                        {linkedMedia.length}/{MAX_LINKED_MEDIA} linked
-                      </span>
-                      <button
-                        type="button"
-                        className="track-icon-btn"
-                        onClick={() => setLinkerOpen(false)}
-                        aria-label="Close media linker"
-                      >
-                        <X size={15} />
-                      </button>
-                    </div>
-                  </div>
-
-                  {linkerTab === 'search' ? (
-                    <>
-                      <div className="feed-linker-kinds">
-                        {LINK_SEARCH_KINDS.map((k) => (
-                          <button
-                            key={k.value}
-                            type="button"
-                            className={`filter-pill ${linkSearchKind === k.value ? 'active' : ''}`}
-                            onClick={() => {
-                              setLinkSearchKind(k.value);
-                              setSearchResults([]);
-                            }}
-                          >
-                            {k.icon}
-                            {k.label}
-                          </button>
-                        ))}
-                      </div>
-
-                      <div className="feed-linker-search-wrap">
-                        <Search size={14} className="feed-linker-search-icon" />
-                        <input
-                          type="text"
-                          className="field-input"
-                          style={{ paddingLeft: 32 }}
-                          placeholder={activeSearchMeta.placeholder}
-                          value={linkQuery}
-                          onChange={(e) => setLinkQuery(e.target.value)}
-                          autoFocus
-                        />
-                        {searchingCatalog && (
-                          <Loader2 size={14} className="spin feed-linker-spinner" />
-                        )}
-                      </div>
-
-                      {linkQuery.trim().length < 2 ? (
-                        <div className="feed-linker-hint">
-                          Type a title to search books, songs, albums, movies, or TV shows to link to your post.
-                        </div>
-                      ) : !searchingCatalog && searchResults.length === 0 ? (
-                        <div className="feed-linker-hint">
-                          No results found for “{linkQuery.trim()}”. Try another title or switch categories.
-                        </div>
-                      ) : (
-                        <div className="feed-attach-grid">
-                          {searchResults.map((item) => {
-                            const key = mediaKey(item);
-                            const isSelected = linkedKeys.has(key);
-                            return (
-                              <button
-                                key={key}
-                                type="button"
-                                className={`feed-attach-option ${isSelected ? 'selected' : ''}`}
-                                onClick={() => handleToggleLinkMedia(item)}
-                              >
-                                <div style={{ width: 32, flexShrink: 0 }}>
-                                  <MediaCover
-                                    entry={{
-                                      title: item.albumTitle || item.title,
-                                      creator: item.creator,
-                                      year: item.year,
-                                      type: item.type,
-                                      coverUrl: item.coverUrl || undefined,
-                                      coverSeed: item.coverSeed,
-                                    }}
-                                    compact
-                                    forceAspect="portrait"
-                                  />
-                                </div>
-                                <div style={{ minWidth: 0, flex: 1, textAlign: 'left' }}>
-                                  <div className="shelf-picker-title">{item.title}</div>
-                                  <div className="shelf-picker-sub">
-                                    {item.isSong ? 'Song' : MEDIA_META[item.type].label} ·{' '}
-                                    {item.creator}
-                                    {item.isSong && item.albumTitle
-                                      ? ` · ${item.albumTitle}`
-                                      : item.year
-                                        ? ` · ${item.year}`
-                                        : ''}
-                                  </div>
-                                </div>
-                                <span className="feed-attach-state">
-                                  {isSelected ? 'Linked' : '+ Link'}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </>
-                  ) : (
-                    <>
-                      <div className="feed-linker-search-wrap">
-                        <Search size={14} className="feed-linker-search-icon" />
-                        <input
-                          type="text"
-                          className="field-input"
-                          style={{ paddingLeft: 32 }}
-                          placeholder="Filter your shelf & songs..."
-                          value={shelfFilterQuery}
-                          onChange={(e) => setShelfFilterQuery(e.target.value)}
-                          autoFocus
-                        />
-                      </div>
-
-                      {entries.length === 0 ? (
-                        <div className="feed-linker-hint">
-                          Your shelf is empty right now — use <strong>Search Catalog</strong> to link any book, song, album, movie, or TV show!
-                        </div>
-                      ) : shelfLinkCandidates.length === 0 ? (
-                        <div className="feed-linker-hint">
-                          No matching items in your shelf. Try <strong>Search Catalog</strong> instead.
-                        </div>
-                      ) : (
-                        <div className="feed-attach-grid">
-                          {shelfLinkCandidates.map((item) => {
-                            const key = mediaKey(item);
-                            const isSelected = linkedKeys.has(key);
-                            return (
-                              <button
-                                key={key}
-                                type="button"
-                                className={`feed-attach-option ${isSelected ? 'selected' : ''}`}
-                                onClick={() => handleToggleLinkMedia(item)}
-                              >
-                                <div style={{ width: 32, flexShrink: 0 }}>
-                                  <MediaCover
-                                    entry={{
-                                      title: item.albumTitle || item.title,
-                                      creator: item.creator,
-                                      year: item.year,
-                                      type: item.type,
-                                      coverUrl: item.coverUrl || undefined,
-                                      coverSeed: item.coverSeed,
-                                    }}
-                                    compact
-                                    forceAspect="portrait"
-                                  />
-                                </div>
-                                <div style={{ minWidth: 0, flex: 1, textAlign: 'left' }}>
-                                  <div className="shelf-picker-title">{item.title}</div>
-                                  <div className="shelf-picker-sub">
-                                    {item.isSong ? 'Song' : MEDIA_META[item.type].label} ·{' '}
-                                    {item.creator}
-                                    {item.rating !== null
-                                      ? ` · ${formatRating(item.rating, scale)}${scale === 'ten' ? '/10' : '★'}`
-                                      : ''}
-                                  </div>
-                                </div>
-                                <span className="feed-attach-state">
-                                  {isSelected ? 'Linked' : '+ Link'}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </>
-                  )}
-                </div>
-              )}
-
-              <div className="feed-composer-footer">
-                <button
-                  type="button"
-                  className={`friend-mini-btn ${linkerOpen ? 'primary' : ''}`}
-                  onClick={() => setLinkerOpen((v) => !v)}
-                >
-                  <Link2 size={13} />
-                  <span>
-                    {linkedMedia.length > 0
-                      ? `Link media (${linkedMedia.length})`
-                      : 'Link media'}
-                  </span>
-                </button>
-
-                <button
-                  type="submit"
-                  className="primary-btn"
-                  disabled={posting || !postText.trim()}
-                >
-                  {posting ? (
-                    <Loader2 size={14} className="spin" />
-                  ) : composerKind === 'rec_request' ? (
-                    <Sparkles size={14} />
-                  ) : (
-                    <Send size={14} />
-                  )}
-                  <span>{composerKind === 'rec_request' ? 'Ask for Recs' : 'Post'}</span>
-                </button>
-              </div>
-            </form>
-          ) : (
-            <div className="feed-guest-composer">
-              <span>Sign in to share posts, ask for recommendations, like, and comment.</span>
+        {!currentUid ? (
+          <div className="empty-state">
+            <Users size={28} color="var(--ink-muted)" />
+            <h3>Your Feed</h3>
+            <p>
+              Sign in to see what your friends are rating, adding to their shelves, posting, and recommending.
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'center', gap: 10 }}>
               <button
                 type="button"
                 className="primary-btn"
@@ -1081,246 +497,337 @@ export const FeedView: React.FC<FeedViewProps> = ({
               >
                 Sign In
               </button>
-            </div>
-          )}
-        </section>
-
-        {/* Feed Filter Bar */}
-        <div className="feed-filter-row">
-          <div className="filter-pills">
-            <button
-              type="button"
-              className={`filter-pill ${feedFilter === 'all' ? 'active' : ''}`}
-              onClick={() => setFeedFilter('all')}
-            >
-              All Feed
-            </button>
-            <button
-              type="button"
-              className={`filter-pill ${feedFilter === 'rec_request' ? 'active' : ''}`}
-              onClick={() => setFeedFilter('rec_request')}
-            >
-              <Sparkles size={12} />
-              Rec Requests
-            </button>
-            <button
-              type="button"
-              className={`filter-pill ${feedFilter === 'post' ? 'active' : ''}`}
-              onClick={() => setFeedFilter('post')}
-            >
-              Posts
-            </button>
-            {currentUid && (
               <button
                 type="button"
-                className={`filter-pill ${feedFilter === 'friends' ? 'active' : ''}`}
-                onClick={() => setFeedFilter('friends')}
+                className="icon-btn"
+                onClick={() => onOpenAuth('signup')}
               >
-                Friends
+                Create Account
               </button>
-            )}
-          </div>
-          <span className="feed-count-label">
-            {filteredPosts.length} {filteredPosts.length === 1 ? 'post' : 'posts'}
-          </span>
-        </div>
-
-        {/* Feed Stream */}
-        {filteredPosts.length === 0 ? (
-          <div className="empty-state">
-            <Sparkles size={26} color="var(--ink-muted)" />
-            <h3>
-              {searchQuery.trim()
-                ? 'No posts match your search'
-                : feedFilter === 'friends'
-                  ? 'No posts from friends yet'
-                  : 'The feed is quiet right now'}
-            </h3>
-            <p>
-              {searchQuery.trim()
-                ? 'Try a different search term or clear your search.'
-                : 'Start the conversation — share what you have been enjoying or ask for recommendations above.'}
-            </p>
+            </div>
           </div>
         ) : (
-          <div className="feed-stream">
-            {filteredPosts.map((post) => {
-              const author = profilesMap.get(post.authorUid);
-              const isLiked = Boolean(currentUid && post.likedBy.includes(currentUid));
-              const isOwner = Boolean(currentUid && post.authorUid === currentUid);
-              const isCommentsOpen = Boolean(expandedComments[post.id]);
-              const isHighlighted = highlightedPostId === post.id;
-
-              return (
-                <article
-                  key={post.id}
-                  ref={(node) => {
-                    if (node) postRefs.current.set(post.id, node);
-                    else postRefs.current.delete(post.id);
-                  }}
-                  className={`feed-post-card ${isHighlighted ? 'highlighted' : ''}`}
+          <>
+            {/* Friends Feed Filter Bar */}
+            <div className="feed-filter-row">
+              <div className="filter-pills">
+                <button
+                  type="button"
+                  className={`filter-pill ${feedFilter === 'all' ? 'active' : ''}`}
+                  onClick={() => setFeedFilter('all')}
                 >
-                  <div className="feed-post-header">
+                  Feed
+                </button>
+                <button
+                  type="button"
+                  className={`filter-pill ${feedFilter === 'rating' ? 'active' : ''}`}
+                  onClick={() => setFeedFilter('rating')}
+                >
+                  <Star size={12} />
+                  Ratings & Adds
+                </button>
+                <button
+                  type="button"
+                  className={`filter-pill ${feedFilter === 'post' ? 'active' : ''}`}
+                  onClick={() => setFeedFilter('post')}
+                >
+                  Posts
+                </button>
+                <button
+                  type="button"
+                  className={`filter-pill ${feedFilter === 'rec_request' ? 'active' : ''}`}
+                  onClick={() => setFeedFilter('rec_request')}
+                >
+                  <Sparkles size={12} />
+                  Rec Requests
+                </button>
+              </div>
+              <span className="feed-count-label">
+                {friendCount} {friendCount === 1 ? 'friend' : 'friends'} · {filteredPosts.length}{' '}
+                {filteredPosts.length === 1 ? 'update' : 'updates'}
+              </span>
+            </div>
+
+            {/* Feed Stream */}
+            {filteredPosts.length === 0 ? (
+              <div className="empty-state">
+                <Users size={26} color="var(--ink-muted)" />
+                <h3>
+                  {searchQuery.trim()
+                    ? 'No matching updates in your feed'
+                    : friendCount === 0
+                      ? 'Add friends to fill your feed'
+                      : 'No updates here yet'}
+                </h3>
+                <p>
+                  {searchQuery.trim()
+                    ? 'Try a different search term or clear your search.'
+                    : friendCount === 0
+                      ? 'When your friends add & rate books, albums, movies, or TV shows — or make a post — it will appear right here.'
+                      : 'Add & rate something on your shelf, or tap the Post button in the corner to share with your friends.'}
+                </p>
+                <div style={{ display: 'flex', justifyContent: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  {friendCount === 0 && (
                     <button
                       type="button"
-                      className="feed-author-btn"
-                      onClick={() => author && onSelectProfile(author)}
+                      className="primary-btn"
+                      onClick={onOpenFindFriends}
                     >
-                      <span
-                        className="profile-avatar-sm"
-                        style={{
-                          width: 36,
-                          height: 36,
-                          fontSize: '0.76rem',
-                          backgroundColor: author?.avatarColor || '#2B50A1',
-                        }}
-                      >
-                        {author?.avatarUrl ? (
-                          <img src={author.avatarUrl} alt={author.name} />
-                        ) : (
-                          getInitials(author?.name)
-                        )}
-                      </span>
-                      <div className="feed-author-meta">
-                        <div className="feed-author-name-line">
-                          <strong>{author?.name || 'Coda Member'}</strong>
-                          {author && <span className="feed-handle">@{author.handle}</span>}
-                        </div>
-                        <span className="feed-time">{formatRelativeTime(post.createdAt)}</span>
-                      </div>
+                      <Users size={14} /> Find Friends
                     </button>
+                  )}
+                  <button
+                    type="button"
+                    className={friendCount === 0 ? 'icon-btn' : 'primary-btn'}
+                    onClick={onOpenComposer}
+                  >
+                    <PenLine size={14} /> New Post
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="feed-stream">
+                {filteredPosts.map((post) => {
+                  const author = profilesMap.get(post.authorUid);
+                  const isLiked = post.likedBy.includes(currentUid);
+                  const isOwner = post.authorUid === currentUid;
+                  const isCommentsOpen = Boolean(expandedComments[post.id]);
+                  const isHighlighted = highlightedPostId === post.id;
+                  const isRatingLog = post.kind === 'rating';
+                  const primaryMedia = post.linkedMedia[0] || post.attachedMedia;
 
-                    <div className="feed-post-header-right">
-                      {post.kind === 'rec_request' && (
-                        <span className={`feed-kind-badge ${post.mediaFocus}`}>
-                          <Sparkles size={11} />
-                          {focusLabel(post.mediaFocus)}
-                        </span>
-                      )}
-                      {isOwner && (
+                  return (
+                    <article
+                      key={post.id}
+                      ref={(node) => {
+                        if (node) postRefs.current.set(post.id, node);
+                        else postRefs.current.delete(post.id);
+                      }}
+                      className={`feed-post-card ${isRatingLog ? 'rating-log' : ''} ${isHighlighted ? 'highlighted' : ''}`}
+                    >
+                      <div className="feed-post-header">
                         <button
                           type="button"
-                          className="track-icon-btn"
-                          title="Delete post"
-                          disabled={deletingPostId === post.id}
-                          onClick={() => handleDeletePost(post.id)}
+                          className="feed-author-btn"
+                          onClick={() => author && onSelectProfile(author)}
                         >
-                          {deletingPostId === post.id ? (
-                            <Loader2 size={13} className="spin" />
-                          ) : (
-                            <Trash2 size={13} />
-                          )}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  <p className="feed-post-text">{post.text}</p>
-
-                  {post.linkedMedia.length > 0 && (
-                    <div
-                      className={`feed-attached-list ${post.linkedMedia.length > 1 ? 'multi' : ''}`}
-                    >
-                      {post.linkedMedia.map((media, idx) => (
-                        <div key={`${post.id}-media-${idx}`} className="feed-attached-card">
-                          <div style={{ width: 46, flexShrink: 0 }}>
-                            <MediaCover
-                              entry={{
-                                title: media.albumTitle || media.title,
-                                creator: media.creator,
-                                year: media.year,
-                                type: media.type,
-                                coverUrl: media.coverUrl || undefined,
-                                coverSeed: media.coverSeed,
-                              }}
-                              compact
-                              forceAspect="portrait"
-                            />
-                          </div>
-                          <div style={{ flex: 1, minWidth: 0 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                              <span className={`medium-tag ${media.type}`}>
-                                {media.isSong && <Music size={10} />}
-                                {media.isSong ? 'Song' : MEDIA_META[media.type].label}
-                              </span>
-                              {media.rating !== null && (
-                                <span className="feed-attached-rating">
-                                  {formatRating(media.rating, scale)}
-                                  {scale === 'ten' ? '/10' : '★'}
+                          <span
+                            className="profile-avatar-sm"
+                            style={{
+                              width: 36,
+                              height: 36,
+                              fontSize: '0.76rem',
+                              backgroundColor: author?.avatarColor || '#2B50A1',
+                            }}
+                          >
+                            {author?.avatarUrl ? (
+                              <img src={author.avatarUrl} alt={author.name} />
+                            ) : (
+                              getInitials(author?.name)
+                            )}
+                          </span>
+                          <div className="feed-author-meta">
+                            <div className="feed-author-name-line">
+                              <strong>{author?.name || 'Coda Member'}</strong>
+                              {author && <span className="feed-handle">@{author.handle}</span>}
+                              {isRatingLog && (
+                                <span className="feed-rating-action-text">
+                                  {ratingActionLabel(primaryMedia)}
                                 </span>
                               )}
                             </div>
-                            <div className="feed-attached-title">{media.title}</div>
-                            <div className="feed-attached-sub">
-                              {media.creator}
-                              {media.isSong && media.albumTitle ? ` · ${media.albumTitle}` : ''}
-                              {media.year ? ` · ${media.year}` : ''}
-                            </div>
+                            <span className="feed-time">{formatRelativeTime(post.createdAt)}</span>
                           </div>
-                          <button
-                            type="button"
-                            className="friend-mini-btn"
-                            title={
-                              media.isSong
-                                ? 'Add this release to your shelf'
-                                : 'Add to your shelf'
-                            }
-                            onClick={() => onAddAttachedToLibrary(media)}
-                          >
-                            <Plus size={12} /> Add
-                          </button>
+                        </button>
+
+                        <div className="feed-post-header-right">
+                          {post.kind === 'rec_request' && (
+                            <span className={`feed-kind-badge ${post.mediaFocus}`}>
+                              <Sparkles size={11} />
+                              {focusLabel(post.mediaFocus)}
+                            </span>
+                          )}
+                          {isRatingLog && primaryMedia && primaryMedia.rating !== null && (
+                            <span className="feed-rating-pill">
+                              <Star size={11} fill="currentColor" />
+                              {formatRating(primaryMedia.rating, scale)}
+                              {scale === 'ten' ? '/10' : ''}
+                            </span>
+                          )}
+                          {isOwner && !post.isLegacyLibraryItem && (
+                            <button
+                              type="button"
+                              className="track-icon-btn"
+                              title="Delete post"
+                              disabled={deletingPostId === post.id}
+                              onClick={() => handleDeletePost(post.id)}
+                            >
+                              {deletingPostId === post.id ? (
+                                <Loader2 size={13} className="spin" />
+                              ) : (
+                                <Trash2 size={13} />
+                              )}
+                            </button>
+                          )}
                         </div>
-                      ))}
-                    </div>
-                  )}
+                      </div>
 
-                  <div className="feed-post-actions">
-                    <button
-                      type="button"
-                      className={`feed-action-btn ${isLiked ? 'liked' : ''}`}
-                      disabled={likingId === post.id}
-                      onClick={() => handleLikeClick(post)}
-                    >
-                      <Heart size={15} fill={isLiked ? 'currentColor' : 'none'} />
-                      <span>{post.likedBy.length}</span>
-                    </button>
+                      {!isRatingLog && post.text && (
+                        <p className="feed-post-text">{post.text}</p>
+                      )}
 
-                    <button
-                      type="button"
-                      className={`feed-action-btn ${isCommentsOpen ? 'active' : ''}`}
-                      onClick={() =>
-                        setExpandedComments((prev) => ({
-                          ...prev,
-                          [post.id]: !prev[post.id],
-                        }))
-                      }
-                    >
-                      <MessageCircle size={15} />
-                      <span>
-                        {post.commentCount > 0
-                          ? `${post.commentCount} ${post.commentCount === 1 ? 'Comment' : 'Comments'}`
-                          : 'Comment'}
-                      </span>
-                    </button>
-                  </div>
+                      {post.linkedMedia.length > 0 && (
+                        <div
+                          className={`feed-attached-list ${post.linkedMedia.length > 1 ? 'multi' : ''}`}
+                        >
+                          {post.linkedMedia.map((media, idx) => {
+                            const alreadyAdded = isMediaInLibrary(entries, {
+                              type: media.type,
+                              isSong: media.isSong,
+                              title: media.title,
+                              creator: media.creator,
+                              albumTitle: media.albumTitle,
+                              deezerAlbumId: media.deezerAlbumId,
+                              itunesCollectionId: media.itunesCollectionId,
+                            });
 
-                  {isCommentsOpen && (
-                    <PostCommentsThread
-                      post={post}
-                      currentUid={currentUid}
-                      profilesMap={profilesMap}
-                      onEnsureProfiles={onEnsureProfiles}
-                      onSelectProfile={onSelectProfile}
-                      onOpenAuth={onOpenAuth}
-                      onNotify={onNotify}
-                    />
-                  )}
-                </article>
-              );
-            })}
-          </div>
+                            return (
+                              <div key={`${post.id}-media-${idx}`} className="feed-attached-card">
+                                <div style={{ width: isRatingLog ? 54 : 46, flexShrink: 0 }}>
+                                  <MediaCover
+                                    entry={{
+                                      title: media.albumTitle || media.title,
+                                      creator: media.creator,
+                                      year: media.year,
+                                      type: media.type,
+                                      coverUrl: media.coverUrl || undefined,
+                                      coverSeed: media.coverSeed,
+                                    }}
+                                    compact
+                                    forceAspect="portrait"
+                                  />
+                                </div>
+                                <div style={{ flex: 1, minWidth: 0 }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                    <span className={`medium-tag ${media.type}`}>
+                                      {media.isSong && <Music size={10} />}
+                                      {media.isSong ? 'Song' : MEDIA_META[media.type].label}
+                                    </span>
+                                    {media.rating !== null && (
+                                      <span className="feed-attached-rating">
+                                        {formatRating(media.rating, scale)}
+                                        {scale === 'ten' ? '/10' : '★'}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="feed-attached-title">{media.title}</div>
+                                  <div className="feed-attached-sub">
+                                    {media.creator}
+                                    {media.isSong && media.albumTitle ? ` · ${media.albumTitle}` : ''}
+                                    {media.year ? ` · ${media.year}` : ''}
+                                  </div>
+                                </div>
+                                {alreadyAdded ? (
+                                  <span
+                                    className="friend-mini-btn added-pill"
+                                    aria-label="Already in your shelf"
+                                  >
+                                    <Check size={12} /> Added
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="friend-mini-btn"
+                                    title={
+                                      media.isSong
+                                        ? 'Add this release to your shelf'
+                                        : 'Add to your shelf'
+                                    }
+                                    onClick={() => onAddAttachedToLibrary(media)}
+                                  >
+                                    <Plus size={12} /> Add
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {isRatingLog && post.text && (
+                        <blockquote className="notif-quote">“{post.text}”</blockquote>
+                      )}
+
+                      {!post.isLegacyLibraryItem && (
+                        <>
+                          <div className="feed-post-actions">
+                            <button
+                              type="button"
+                              className={`feed-action-btn ${isLiked ? 'liked' : ''}`}
+                              disabled={likingId === post.id}
+                              onClick={() => handleLikeClick(post)}
+                            >
+                              <Heart size={15} fill={isLiked ? 'currentColor' : 'none'} />
+                              <span>{post.likedBy.length}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              className={`feed-action-btn ${isCommentsOpen ? 'active' : ''}`}
+                              onClick={() =>
+                                setExpandedComments((prev) => ({
+                                  ...prev,
+                                  [post.id]: !prev[post.id],
+                                }))
+                              }
+                            >
+                              <MessageCircle size={15} />
+                              <span>
+                                {post.commentCount > 0
+                                  ? `${post.commentCount} ${post.commentCount === 1 ? 'Comment' : 'Comments'}`
+                                  : 'Comment'}
+                              </span>
+                            </button>
+                          </div>
+
+                          {isCommentsOpen && (
+                            <PostCommentsThread
+                              post={post}
+                              currentUid={currentUid}
+                              profilesMap={profilesMap}
+                              onEnsureProfiles={onEnsureProfiles}
+                              onSelectProfile={onSelectProfile}
+                              onOpenAuth={onOpenAuth}
+                              onNotify={onNotify}
+                            />
+                          )}
+                        </>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </>
         )}
       </div>
+
+      {/* Floating Corner Post Button */}
+      <button
+        type="button"
+        className="floating-post-btn"
+        onClick={() => {
+          if (!currentUid) {
+            onOpenAuth('signin');
+          } else {
+            onOpenComposer();
+          }
+        }}
+        title="Create a new post or ask friends for recommendations"
+      >
+        <PenLine size={16} />
+        <span>Post</span>
+      </button>
     </div>
   );
 };

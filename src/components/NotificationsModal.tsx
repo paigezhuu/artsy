@@ -10,8 +10,9 @@ import {
   UserPlus,
   Heart,
   MessageCircle,
+  LayoutGrid,
 } from 'lucide-react';
-import { MEDIA_META } from '../types';
+import { MEDIA_META, MediaEntry, isMediaInLibrary } from '../types';
 import {
   ActivityNotificationRecord,
   FriendshipRecord,
@@ -21,6 +22,7 @@ import {
 import { MediaCover } from './MediaCover';
 
 interface NotificationsModalProps {
+  entries: MediaEntry[];
   incomingRequests: FriendshipRecord[];
   recommendations: RecommendationRecord[];
   activityNotifications: ActivityNotificationRecord[];
@@ -33,6 +35,7 @@ interface NotificationsModalProps {
   onDismissRecommendation: (recId: string) => Promise<void>;
   onDismissActivity: (notifId: string) => Promise<void>;
   onOpenFeedPost: (postId: string) => void;
+  onOpenSharedBoard: (boardId: string) => void;
 }
 
 function formatRelativeTime(ts: number): string {
@@ -48,6 +51,7 @@ function formatRelativeTime(ts: number): string {
 }
 
 export const NotificationsModal: React.FC<NotificationsModalProps> = ({
+  entries,
   incomingRequests,
   recommendations,
   activityNotifications,
@@ -60,6 +64,7 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
   onDismissRecommendation,
   onDismissActivity,
   onOpenFeedPost,
+  onOpenSharedBoard,
 }) => {
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -233,6 +238,15 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                       const kindLabel = rec.isSong
                         ? 'song'
                         : MEDIA_META[rec.mediaType].label.toLowerCase();
+                      const alreadyAdded = isMediaInLibrary(entries, {
+                        type: rec.mediaType,
+                        isSong: rec.isSong,
+                        title: rec.title,
+                        creator: rec.creator,
+                        albumTitle: rec.albumTitle,
+                        deezerAlbumId: rec.deezerAlbumId,
+                        itunesCollectionId: rec.itunesCollectionId,
+                      });
                       const isBusy = busyId === rec.id;
 
                       return (
@@ -346,16 +360,25 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                                 {rec.year ? ` · ${rec.year}` : ''}
                               </div>
                             </div>
-                            <button
-                              type="button"
-                              className="friend-mini-btn primary"
-                              onClick={() => {
-                                onAddRecommendedToLibrary(rec);
-                                onClose();
-                              }}
-                            >
-                              <Plus size={12} /> Add
-                            </button>
+                            {alreadyAdded ? (
+                              <span
+                                className="friend-mini-btn added-pill"
+                                aria-label="Already in your shelf"
+                              >
+                                <Check size={12} /> Added
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                className="friend-mini-btn primary"
+                                onClick={() => {
+                                  onAddRecommendedToLibrary(rec);
+                                  onClose();
+                                }}
+                              >
+                                <Plus size={12} /> Add
+                              </button>
+                            )}
                           </div>
 
                           {rec.note && (
@@ -426,6 +449,8 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                                     color="var(--heart-fill)"
                                     fill="var(--heart-fill)"
                                   />
+                                ) : item.type === 'board_share' ? (
+                                  <LayoutGrid size={12} color="var(--accent-tv)" />
                                 ) : (
                                   <MessageCircle size={12} color="var(--accent-music)" />
                                 )}
@@ -444,7 +469,9 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                                 <span>
                                   {item.type === 'like'
                                     ? 'liked your post'
-                                    : 'commented on your post'}
+                                    : item.type === 'board_share'
+                                      ? 'shared a board with you'
+                                      : 'commented on your post'}
                                 </span>
                                 {!item.read && <span className="unread-dot" title="New" />}
                               </span>
@@ -478,7 +505,11 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                             type="button"
                             className="notif-activity-link"
                             onClick={() => {
-                              onOpenFeedPost(item.postId);
+                              if (item.type === 'board_share') {
+                                onOpenSharedBoard(item.postId);
+                              } else {
+                                onOpenFeedPost(item.postId);
+                              }
                               onClose();
                             }}
                           >
@@ -487,7 +518,8 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                             )}
                             {item.postExcerpt && (
                               <div className="notif-post-excerpt">
-                                Post: “{item.postExcerpt}
+                                {item.type === 'board_share' ? 'Board: ' : 'Post: '}“
+                                {item.postExcerpt}
                                 {item.postExcerpt.length >= 140 ? '…' : ''}”
                               </div>
                             )}

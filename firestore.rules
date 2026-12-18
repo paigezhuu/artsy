@@ -99,15 +99,16 @@ rules_version = '2';
 // Document ID: {postId} (client-generated post ID, 1..128 chars)
 // Access: Public read (general community feed). Authenticated create by author
 //   with likedBy == [] and commentCount == 0. Authenticated update ONLY for
-//   toggling own UID in likedBy or incrementing/decrementing commentCount by 1
+//   toggling own UID in likedBy, incrementing/decrementing commentCount by 1,
+//   or by the post author on a 'rating' post to update text/attachedMedia/linkedMedia
 //   (all other fields immutable). Delete by post author only.
 //   NO PII is permitted in this document.
 // Fields:
 //   - id: string (required, immutable, must equal {postId}, 1..128 chars)
 //   - authorUid: string (required, immutable, == auth.uid on create, 1..128 chars)
-//   - kind: string (required, immutable, enum: 'post' | 'rec_request')
-//   - mediaFocus: string (required, enum: 'any' | 'book' | 'music' | 'movie' | 'tv')
-//   - text: string (required, 1..1500 chars)
+//   - kind: string (required, immutable, enum: 'post' | 'rec_request' | 'rating')
+//   - mediaFocus: string (required, immutable, enum: 'any' | 'book' | 'music' | 'movie' | 'tv')
+//   - text: string (required, 0..1500 chars for 'rating'; 1..1500 chars for 'post' | 'rec_request')
 //   - attachedMedia: map | null (optional, keys subset of type/title/creator/year/rating/coverUrl/coverSeed/isSong/albumTitle/deezerAlbumId/itunesCollectionId)
 //   - linkedMedia: list<map> | null (optional, <= 4 items, each validated as attachedMedia)
 //   - likedBy: list<string> (required, <= 5000 items, empty on create)
@@ -137,12 +138,29 @@ rules_version = '2';
 //   - id: string (required, immutable, must equal {notifId}, 1..128 chars)
 //   - toUid: string (required, immutable, 1..128 chars, != fromUid)
 //   - fromUid: string (required, immutable, == auth.uid on create, 1..128 chars)
-//   - type: string (required, immutable, enum: 'like' | 'comment')
+//   - type: string (required, immutable, enum: 'like' | 'comment' | 'board_share')
 //   - postId: string (required, immutable, 1..128 chars)
 //   - postExcerpt: string (required, immutable, 0..160 chars)
 //   - commentText: string | null (optional, immutable, 0..300 chars when non-null)
 //   - read: bool (required, must be false on create)
 //   - createdAt: number | timestamp (required, immutable, >= 0 if number)
+//
+// Collection: boards
+// Document ID: {boardId} (client-generated board ID, 1..128 chars)
+// Access: Publicly readable when visibility == 'public'; private boards readable
+//   ONLY by ownerUid or UIDs in sharedWithUids. Create, update, and delete strictly
+//   by ownerUid. NO PII is permitted in this document.
+// Fields:
+//   - id: string (required, immutable, must equal {boardId}, 1..128 chars)
+//   - ownerUid: string (required, immutable, 1..128 chars, == request.auth.uid on create)
+//   - title: string (required, 1..120 chars)
+//   - description: string (required, 0..500 chars)
+//   - visibility: string (required, enum: 'public' | 'private')
+//   - showOnProfile: bool (required)
+//   - sharedWithUids: list<string> (required, <= 50 items; when non-empty, element 0 is string 1..128 chars)
+//   - items: list<map> (required, <= 40 items; when non-empty, element 0 validated via isValidBoardItem)
+//   - createdAt: number | timestamp (required, immutable, >= 0 if number)
+//   - updatedAt: number | timestamp (required, >= 0 if number)
 //
 // ===============================================================
 
@@ -540,9 +558,11 @@ service cloud.firestore {
         ]) &&
         data.id is string && data.id == postId && data.id.size() >= 1 && data.id.size() <= 128 &&
         data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128 &&
-        data.kind is string && data.kind in ['post', 'rec_request'] &&
+        data.kind is string && data.kind in ['post', 'rec_request', 'rating'] &&
         data.mediaFocus is string && data.mediaFocus in ['any', 'book', 'music', 'movie', 'tv'] &&
-        data.text is string && data.text.size() >= 1 && data.text.size() <= 1500 &&
+        data.text is string &&
+        data.text.size() <= 1500 &&
+        (data.kind == 'rating' || data.text.size() >= 1) &&
         (!('attachedMedia' in data) ||
           data.attachedMedia == null ||
           isValidAttachedMedia(data.attachedMedia)) &&
@@ -607,7 +627,7 @@ service cloud.firestore {
         data.toUid is string && data.toUid.size() >= 1 && data.toUid.size() <= 128 &&
         data.fromUid is string && data.fromUid.size() >= 1 && data.fromUid.size() <= 128 &&
         data.toUid != data.fromUid &&
-        data.type is string && data.type in ['like', 'comment'] &&
+        data.type is string && data.type in ['like', 'comment', 'board_share'] &&
         data.postId is string && data.postId.size() >= 1 && data.postId.size() <= 128 &&
         data.postExcerpt is string && data.postExcerpt.size() <= 160 &&
         (!('commentText' in data) ||
@@ -615,6 +635,97 @@ service cloud.firestore {
           (data.commentText is string && data.commentText.size() <= 300)) &&
         data.read is bool &&
         ((data.createdAt is number && data.createdAt >= 0) || data.createdAt is timestamp);
+    }
+
+    function isValidBoardItem(item) {
+      return item is map &&
+        item.keys().hasOnly([
+          'id',
+          'type',
+          'isSong',
+          'title',
+          'creator',
+          'albumTitle',
+          'year',
+          'rating',
+          'coverUrl',
+          'coverSeed',
+          'deezerAlbumId',
+          'itunesCollectionId',
+          'note'
+        ]) &&
+        item.keys().hasAll(['id', 'type', 'title', 'creator', 'coverSeed']) &&
+        item.id is string && item.id.size() >= 1 && item.id.size() <= 128 &&
+        item.type is string && item.type in ['book', 'music', 'movie', 'tv'] &&
+        (!('isSong' in item) || item.isSong is bool) &&
+        item.title is string && item.title.size() >= 1 && item.title.size() <= 200 &&
+        item.creator is string && item.creator.size() <= 200 &&
+        (!('albumTitle' in item) ||
+          item.albumTitle == null ||
+          (item.albumTitle is string && item.albumTitle.size() <= 200)) &&
+        (!('year' in item) ||
+          item.year == null ||
+          (item.year is number && item.year >= -5000 && item.year <= 3000)) &&
+        (!('rating' in item) ||
+          item.rating == null ||
+          (item.rating is number && item.rating >= 0.5 && item.rating <= 5.0)) &&
+        item.coverSeed is number &&
+        (!('coverUrl' in item) ||
+          item.coverUrl == null ||
+          isValidImageUrlOrEmpty(item.coverUrl, 300000)) &&
+        (!('deezerAlbumId' in item) ||
+          item.deezerAlbumId == null ||
+          (item.deezerAlbumId is number && item.deezerAlbumId >= 0)) &&
+        (!('itunesCollectionId' in item) ||
+          item.itunesCollectionId == null ||
+          (item.itunesCollectionId is number && item.itunesCollectionId >= 0)) &&
+        (!('note' in item) ||
+          item.note == null ||
+          (item.note is string && item.note.size() <= 300));
+    }
+
+    function isValidBoard(data, boardId) {
+      return hasOnlyAllowedFields([
+          'id',
+          'ownerUid',
+          'title',
+          'description',
+          'visibility',
+          'showOnProfile',
+          'sharedWithUids',
+          'items',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        hasRequiredFields([
+          'id',
+          'ownerUid',
+          'title',
+          'description',
+          'visibility',
+          'showOnProfile',
+          'sharedWithUids',
+          'items',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id is string && data.id == boardId && data.id.size() >= 1 && data.id.size() <= 128 &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.description is string && data.description.size() <= 500 &&
+        data.visibility is string && data.visibility in ['public', 'private'] &&
+        data.showOnProfile is bool &&
+        data.sharedWithUids is list &&
+        data.sharedWithUids.size() <= 50 &&
+        (data.sharedWithUids.size() == 0 ||
+          (data.sharedWithUids[0] is string &&
+            data.sharedWithUids[0].size() >= 1 &&
+            data.sharedWithUids[0].size() <= 128)) &&
+        data.items is list &&
+        data.items.size() <= 40 &&
+        (data.items.size() == 0 || isValidBoardItem(data.items[0])) &&
+        ((data.createdAt is number && data.createdAt >= 0) || data.createdAt is timestamp) &&
+        ((data.updatedAt is number && data.updatedAt >= 0) || data.updatedAt is timestamp);
     }
 
     // ===============================================================
@@ -715,7 +826,11 @@ service cloud.firestore {
             request.resource.data.commentCount is number &&
             (request.resource.data.commentCount == resource.data.commentCount + 1 ||
               (resource.data.commentCount > 0 &&
-                request.resource.data.commentCount == resource.data.commentCount - 1)))
+                request.resource.data.commentCount == resource.data.commentCount - 1))) ||
+          (resource.data.authorUid == request.auth.uid &&
+            resource.data.kind == 'rating' &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text', 'attachedMedia', 'linkedMedia']) &&
+            areImmutableFieldsUnchanged(['id', 'authorUid', 'kind', 'mediaFocus', 'likedBy', 'commentCount', 'createdAt']))
         );
       allow delete: if isAuthenticated() && resource.data.authorUid == request.auth.uid;
 
@@ -734,7 +849,7 @@ service cloud.firestore {
       }
     }
 
-    // Private activity notifications for post likes and comments
+    // Private activity notifications for post likes, comments, and board shares
     match /notifications/{notifId} {
       allow read: if isAuthenticated() &&
         (resource.data.toUid == request.auth.uid || resource.data.fromUid == request.auth.uid);
@@ -750,6 +865,22 @@ service cloud.firestore {
         isValidNotification(request.resource.data, notifId);
       allow delete: if isAuthenticated() &&
         (resource.data.toUid == request.auth.uid || resource.data.fromUid == request.auth.uid);
+    }
+
+    // Mixed-media boards (publicly readable when public; private boards scoped to owner and sharedWithUids)
+    match /boards/{boardId} {
+      allow read: if resource.data.visibility == 'public' ||
+        (isAuthenticated() &&
+          (resource.data.ownerUid == request.auth.uid ||
+            request.auth.uid in resource.data.sharedWithUids));
+      allow create: if isAuthenticated() &&
+        isValidBoard(request.resource.data, boardId) &&
+        request.resource.data.ownerUid == request.auth.uid;
+      allow update: if isAuthenticated() &&
+        resource.data.ownerUid == request.auth.uid &&
+        areImmutableFieldsUnchanged(['id', 'ownerUid', 'createdAt']) &&
+        isValidBoard(request.resource.data, boardId);
+      allow delete: if isAuthenticated() && resource.data.ownerUid == request.auth.uid;
     }
 
     // Default deny on all other paths

@@ -1,6 +1,6 @@
 export type MediaType = 'book' | 'music' | 'movie' | 'tv';
 
-export type ViewMode = 'feed' | 'grid' | 'table' | 'profile';
+export type ViewMode = 'feed' | 'grid' | 'table' | 'boards' | 'profile';
 
 export type SortOption =
   | 'recent'
@@ -136,4 +136,73 @@ export function formatDuration(seconds?: number): string {
   const mins = Math.floor(seconds / 60);
   const secs = Math.floor(seconds % 60);
   return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function normalizeMatchText(raw?: string | null): string {
+  return (raw || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isMediaInLibrary(
+  entries: MediaEntry[],
+  candidate: {
+    type: MediaType;
+    isSong?: boolean;
+    title: string;
+    creator: string;
+    albumTitle?: string | null;
+    deezerAlbumId?: number | null;
+    itunesCollectionId?: number | null;
+  }
+): boolean {
+  const cTitle = normalizeMatchText(candidate.title);
+  const cCreator = normalizeMatchText(candidate.creator);
+  const cAlbum = normalizeMatchText(candidate.albumTitle);
+
+  return entries.some((entry) => {
+    if (entry.type !== candidate.type) return false;
+
+    if (
+      candidate.deezerAlbumId &&
+      entry.deezerAlbumId &&
+      candidate.deezerAlbumId === entry.deezerAlbumId
+    ) {
+      return true;
+    }
+    if (
+      candidate.itunesCollectionId &&
+      entry.itunesCollectionId &&
+      candidate.itunesCollectionId === entry.itunesCollectionId
+    ) {
+      return true;
+    }
+
+    const eTitle = normalizeMatchText(entry.title);
+    const eCreator = normalizeMatchText(entry.creator);
+    const creatorCompatible =
+      !cCreator ||
+      !eCreator ||
+      cCreator === eCreator ||
+      cCreator.includes(eCreator) ||
+      eCreator.includes(cCreator);
+
+    if (candidate.isSong && candidate.type === 'music') {
+      if (cAlbum && eTitle === cAlbum && creatorCompatible) return true;
+      if (
+        cTitle &&
+        creatorCompatible &&
+        entry.tracks?.some((t) => normalizeMatchText(t.title) === cTitle)
+      ) {
+        return true;
+      }
+      return eTitle === cTitle && creatorCompatible;
+    }
+
+    return Boolean(cTitle) && eTitle === cTitle && creatorCompatible;
+  });
 }

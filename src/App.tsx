@@ -30,6 +30,7 @@ import { auth, googleProvider } from './lib/firebase';
 import {
   ActivityNotificationRecord,
   AttachedPostMedia,
+  BoardRecord,
   FeedPostRecord,
   FriendshipRecord,
   PublicProfileRecord,
@@ -39,11 +40,15 @@ import {
   deleteActivityNotification,
   deleteAllCloudUserData,
   deleteCloudEntry,
+  deleteRatingFeedPost,
   deleteRecommendation,
   ensureUsernameReserved,
+  fetchBoardById,
+  fetchFriendsLibraryActivity,
   fetchProfilesByUids,
   fetchPublicEntries,
   fetchPublicFriendsForUser,
+  fetchPublicProfileBoards,
   fetchPublicProfileByHandle,
   getCloudProfile,
   markActivityNotificationsRead,
@@ -59,9 +64,12 @@ import {
   subscribeToActivityNotifications,
   subscribeToCloudEntries,
   subscribeToCloudProfile,
-  subscribeToFeedPosts,
+  subscribeToFriendsFeedPosts,
   subscribeToIncomingRecommendations,
+  subscribeToMyBoards,
   subscribeToMyFriendships,
+  subscribeToSharedBoards,
+  syncEntryToFeed,
   togglePostLike,
 } from './services/cloudService';
 import {
@@ -97,6 +105,9 @@ import { PeopleModal, FriendRelation } from './components/PeopleModal';
 import { RecommendModal } from './components/RecommendModal';
 import { NotificationsModal } from './components/NotificationsModal';
 import { FeedView } from './components/FeedView';
+import { PostComposerModal } from './components/PostComposerModal';
+import { BoardsView } from './components/BoardsView';
+import { BoardModal } from './components/BoardModal';
 
 type CategoryFilter = 'all' | MediaType;
 
@@ -121,16 +132,26 @@ export default function App() {
   const [viewedProfile, setViewedProfile] = useState<PublicProfileRecord | null>(null);
   const [viewedEntries, setViewedEntries] = useState<MediaEntry[]>([]);
   const [viewedFriends, setViewedFriends] = useState<PublicProfileRecord[]>([]);
+  const [viewedBoards, setViewedBoards] = useState<BoardRecord[]>([]);
   const [loadingPublicProfile, setLoadingPublicProfile] = useState(false);
 
-  // Friends, Friend Requests, Recommendations & Community Feed (real-time synced from Firestore)
+  // Media Boards (Pinterest-style mixed-media collages)
+  const [myBoards, setMyBoards] = useState<BoardRecord[]>([]);
+  const [sharedBoards, setSharedBoards] = useState<BoardRecord[]>([]);
+  const [activeBoard, setActiveBoard] = useState<BoardRecord | null>(null);
+  const [loadingBoard, setLoadingBoard] = useState(false);
+  const [boardModalState, setBoardModalState] = useState<'create' | BoardRecord | null>(null);
+
+  // Friends, Friend Requests, Recommendations & Friends Feed (real-time synced from Firestore)
   const [friendships, setFriendships] = useState<FriendshipRecord[]>([]);
   const [recommendations, setRecommendations] = useState<RecommendationRecord[]>([]);
   const [feedPosts, setFeedPosts] = useState<FeedPostRecord[]>([]);
+  const [legacyFriendActivity, setLegacyFriendActivity] = useState<FeedPostRecord[]>([]);
   const [activityNotifications, setActivityNotifications] = useState<
     ActivityNotificationRecord[]
   >([]);
   const [highlightedPostId, setHighlightedPostId] = useState<string | null>(null);
+  const [composerOpen, setComposerOpen] = useState(false);
   const [friendProfiles, setFriendProfiles] = useState<Map<string, PublicProfileRecord>>(
     () => new Map()
   );
@@ -191,17 +212,6 @@ export default function App() {
     saveRatingScale(scale);
   }, [scale]);
 
-  // Subscribe to the public Community Feed (visible to everyone, signed in or out)
-  useEffect(() => {
-    const unsub = subscribeToFeedPosts(
-      (posts) => {
-        setFeedPosts(posts);
-      },
-      (err) => console.error('Feed sync error:', err)
-    );
-    return () => unsub();
-  }, []);
-
   // Listen to Firebase Auth state & sync with Firestore
   useEffect(() => {
     let unsubProfile: (() => void) | null = null;
@@ -209,6 +219,8 @@ export default function App() {
     let unsubFriends: (() => void) | null = null;
     let unsubRecs: (() => void) | null = null;
     let unsubActivity: (() => void) | null = null;
+    let unsubMyBoards: (() => void) | null = null;
+    let unsubSharedBoards: (() => void) | null = null;
 
     const unsubAuth = onAuthStateChanged(auth, async (user) => {
       unsubProfile?.();
@@ -216,11 +228,15 @@ export default function App() {
       unsubFriends?.();
       unsubRecs?.();
       unsubActivity?.();
+      unsubMyBoards?.();
+      unsubSharedBoards?.();
       unsubProfile = null;
       unsubEntries = null;
       unsubFriends = null;
       unsubRecs = null;
       unsubActivity = null;
+      unsubMyBoards = null;
+      unsubSharedBoards = null;
 
       setAuthUser(user);
       setAuthReady(true);
@@ -230,7 +246,11 @@ export default function App() {
         setProfile(loadProfile());
         setFriendships([]);
         setRecommendations([]);
+        setFeedPosts([]);
+        setLegacyFriendActivity([]);
         setActivityNotifications([]);
+        setMyBoards([]);
+        setSharedBoards([]);
         return;
       }
 
@@ -321,6 +341,22 @@ export default function App() {
           },
           (err) => console.error('Activity notifications sync error:', err)
         );
+
+        unsubMyBoards = subscribeToMyBoards(
+          user.uid,
+          (boards) => {
+            setMyBoards(boards);
+          },
+          (err) => console.error('My boards sync error:', err)
+        );
+
+        unsubSharedBoards = subscribeToSharedBoards(
+          user.uid,
+          (boards) => {
+            setSharedBoards(boards);
+          },
+          (err) => console.error('Shared boards sync error:', err)
+        );
       } catch (err) {
         console.error('Cloud initialization error:', err);
         showToast('Could not connect to cloud sync — please refresh');
@@ -334,6 +370,8 @@ export default function App() {
       unsubFriends?.();
       unsubRecs?.();
       unsubActivity?.();
+      unsubMyBoards?.();
+      unsubSharedBoards?.();
     };
   }, [showToast]);
 
@@ -377,10 +415,29 @@ export default function App() {
     feedPosts.forEach((p) => {
       if (p.authorUid) uids.push(p.authorUid);
     });
+    myBoards.forEach((b) => {
+      b.sharedWithUids.forEach((u) => uids.push(u));
+    });
+    sharedBoards.forEach((b) => {
+      if (b.ownerUid) uids.push(b.ownerUid);
+    });
+    if (activeBoard?.ownerUid) {
+      uids.push(activeBoard.ownerUid);
+    }
     if (uids.length > 0) {
       ensureProfiles(uids);
     }
-  }, [authUser, friendships, recommendations, activityNotifications, feedPosts, ensureProfiles]);
+  }, [
+    authUser,
+    friendships,
+    recommendations,
+    activityNotifications,
+    feedPosts,
+    myBoards,
+    sharedBoards,
+    activeBoard,
+    ensureProfiles,
+  ]);
 
   // Always include the signed-in user's latest live profile in the lookup map
   const allProfilesMap = useMemo(() => {
@@ -435,6 +492,59 @@ export default function App() {
     }
     return set;
   }, [friendships, authUser]);
+
+  const friendsFeedAuthorKey = useMemo(() => {
+    if (!authUser) return '';
+    return [authUser.uid, ...Array.from(friendUidSet).sort()].join(',');
+  }, [authUser, friendUidSet]);
+
+  // Subscribe ONLY to posts from yourself and your accepted friends (friends-only feed)
+  useEffect(() => {
+    if (!friendsFeedAuthorKey) {
+      setFeedPosts([]);
+      return;
+    }
+    const authorUids = friendsFeedAuthorKey.split(',').filter(Boolean);
+    const unsub = subscribeToFriendsFeedPosts(
+      authorUids,
+      (posts) => {
+        setFeedPosts(posts);
+      },
+      (err) => console.error('Friends feed sync error:', err)
+    );
+    return () => unsub();
+  }, [friendsFeedAuthorKey]);
+
+  const friendOnlyKey = useMemo(
+    () => Array.from(friendUidSet).sort().join(','),
+    [friendUidSet]
+  );
+
+  // Also load friends' existing library ratings/additions so even items logged before today show up
+  useEffect(() => {
+    if (!authUser || !friendOnlyKey) {
+      setLegacyFriendActivity([]);
+      return;
+    }
+    let active = true;
+    const friendUids = friendOnlyKey.split(',').filter(Boolean);
+    fetchFriendsLibraryActivity(friendUids)
+      .then((items) => {
+        if (active) setLegacyFriendActivity(items);
+      })
+      .catch(console.error);
+    return () => {
+      active = false;
+    };
+  }, [authUser, friendOnlyKey]);
+
+  // Merge live friend posts with any legacy friend library entries not yet in `posts`
+  const mergedFriendsFeed = useMemo(() => {
+    if (!authUser) return [];
+    const seenIds = new Set(feedPosts.map((p) => p.id));
+    const extras = legacyFriendActivity.filter((item) => !seenIds.has(item.id));
+    return [...feedPosts, ...extras].sort((a, b) => b.createdAt - a.createdAt);
+  }, [authUser, feedPosts, legacyFriendActivity]);
 
   const myFriendsList = useMemo(() => {
     if (!authUser) return [];
@@ -501,6 +611,54 @@ export default function App() {
     }
   };
 
+  // Keep activeBoard live-synced when myBoards or sharedBoards update in real time
+  useEffect(() => {
+    if (!activeBoard) return;
+    const fresh =
+      myBoards.find((b) => b.id === activeBoard.id) ||
+      sharedBoards.find((b) => b.id === activeBoard.id);
+    if (fresh && fresh.updatedAt !== activeBoard.updatedAt) {
+      setActiveBoard(fresh);
+    }
+  }, [myBoards, sharedBoards, activeBoard]);
+
+  const myPublicProfileBoards = useMemo(
+    () => myBoards.filter((b) => b.visibility === 'public' && b.showOnProfile),
+    [myBoards]
+  );
+
+  const openBoardById = useCallback(
+    async (boardId: string) => {
+      setViewedProfile(null);
+      setViewMode('boards');
+      const cached =
+        myBoards.find((b) => b.id === boardId) ||
+        sharedBoards.find((b) => b.id === boardId) ||
+        viewedBoards.find((b) => b.id === boardId);
+      if (cached) {
+        setActiveBoard(cached);
+        return;
+      }
+      setLoadingBoard(true);
+      try {
+        const fetched = await fetchBoardById(boardId);
+        if (fetched) {
+          setActiveBoard(fetched);
+          if (fetched.ownerUid) ensureProfiles([fetched.ownerUid]);
+        } else {
+          setActiveBoard(null);
+          showToast('Board not found or you do not have access');
+        }
+      } catch {
+        setActiveBoard(null);
+        showToast('This board is private or unavailable');
+      } finally {
+        setLoadingBoard(false);
+      }
+    },
+    [myBoards, sharedBoards, viewedBoards, ensureProfiles, showToast]
+  );
+
   // Support opening a shared public profile URL (?u=handle)
   const openPublicProfile = useCallback(
     async (record: PublicProfileRecord) => {
@@ -508,20 +666,24 @@ export default function App() {
         setViewedProfile(null);
         setViewedEntries([]);
         setViewedFriends([]);
+        setViewedBoards([]);
         setViewMode('profile');
         return;
       }
       setLoadingPublicProfile(true);
       setViewedProfile(record);
       setViewedFriends([]);
+      setViewedBoards([]);
       setViewMode('profile');
       try {
-        const [pubEntries, pubFriends] = await Promise.all([
+        const [pubEntries, pubFriends, pubBoards] = await Promise.all([
           fetchPublicEntries(record.uid),
           fetchPublicFriendsForUser(record.uid).catch(() => []),
+          fetchPublicProfileBoards(record.uid).catch(() => []),
         ]);
         setViewedEntries(pubEntries);
         setViewedFriends(pubFriends);
+        setViewedBoards(pubBoards);
       } catch {
         setViewedEntries([]);
         showToast('Could not load public ratings for this user');
@@ -535,6 +697,11 @@ export default function App() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const sharedHandle = params.get('u');
+    const sharedBoardId = params.get('board');
+    if (sharedBoardId && authReady) {
+      openBoardById(sharedBoardId);
+      return;
+    }
     if (sharedHandle) {
       fetchPublicProfileByHandle(sharedHandle)
         .then((found) => {
@@ -548,7 +715,7 @@ export default function App() {
           // ignore
         });
     }
-  }, [openPublicProfile, showToast]);
+  }, [openPublicProfile, openBoardById, authReady, showToast]);
 
   // Automatically fetch real cover art for any entry missing a coverUrl
   const hydrateMissingCovers = useCallback(
@@ -641,6 +808,8 @@ export default function App() {
       } else if (
         !isTyping &&
         !modalOpen &&
+        !composerOpen &&
+        !boardModalState &&
         !authModalMode &&
         !peopleOpen &&
         !notificationsOpen &&
@@ -656,7 +825,16 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [modalOpen, authModalMode, peopleOpen, notificationsOpen, recommendTarget, selectedId]);
+  }, [
+    modalOpen,
+    composerOpen,
+    boardModalState,
+    authModalMode,
+    peopleOpen,
+    notificationsOpen,
+    recommendTarget,
+    selectedId,
+  ]);
 
   const isViewingOtherProfile = Boolean(viewedProfile && viewMode === 'profile');
 
@@ -753,6 +931,7 @@ export default function App() {
         console.error('Failed to save entry to cloud:', err);
         showToast('Cloud save failed — please try again');
       });
+      syncEntryToFeed(authUser.uid, saved).catch(console.error);
       syncCountIfSignedIn(nextCount);
     }
 
@@ -763,9 +942,18 @@ export default function App() {
   };
 
   const handleUpdateEntry = (updated: MediaEntry) => {
+    const prevEntry = entries.find((e) => e.id === updated.id);
     setEntries((prev) => prev.map((e) => (e.id === updated.id ? updated : e)));
     if (authUser) {
       saveCloudEntry(authUser.uid, updated).catch(console.error);
+      if (
+        !prevEntry ||
+        prevEntry.rating !== updated.rating ||
+        prevEntry.notes !== updated.notes ||
+        prevEntry.coverUrl !== updated.coverUrl
+      ) {
+        syncEntryToFeed(authUser.uid, updated).catch(console.error);
+      }
     }
   };
 
@@ -782,6 +970,7 @@ export default function App() {
     setSelectedId(null);
     if (authUser) {
       deleteCloudEntry(authUser.uid, id).catch(console.error);
+      deleteRatingFeedPost(authUser.uid, id).catch(console.error);
       syncCountIfSignedIn(nextCount);
     }
     if (target) showToast(`Removed "${target.title}"`);
@@ -967,6 +1156,14 @@ export default function App() {
     navigator.clipboard
       ?.writeText(url)
       .then(() => showToast(`Copied profile link (@${targetHandle})`))
+      .catch(() => showToast(url));
+  };
+
+  const handleCopyBoardLink = (boardId: string) => {
+    const url = `${window.location.origin}/?board=${encodeURIComponent(boardId)}`;
+    navigator.clipboard
+      ?.writeText(url)
+      .then(() => showToast('Copied board link'))
       .catch(() => showToast(url));
   };
 
@@ -1274,6 +1471,7 @@ export default function App() {
                   className="category-tab"
                   onClick={() => {
                     setViewedProfile(null);
+                    setActiveBoard(null);
                     setCategory('all');
                     setViewMode('grid');
                   }}
@@ -1281,6 +1479,22 @@ export default function App() {
                   <Library size={13} />
                   <span>My Shelf</span>
                   <span className="tab-count">{counts.all}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`category-tab ${viewMode === 'boards' ? 'active' : ''}`}
+                  onClick={() => {
+                    setViewedProfile(null);
+                    setActiveBoard(null);
+                    setViewMode('boards');
+                    if (window.location.search) {
+                      window.history.replaceState({}, '', window.location.pathname);
+                    }
+                  }}
+                >
+                  <LayoutGrid size={13} />
+                  <span>Boards</span>
+                  <span className="tab-count">{myBoards.length + sharedBoards.length}</span>
                 </button>
               </nav>
             )}
@@ -1293,11 +1507,11 @@ export default function App() {
         <div className="container">
           {viewMode === 'feed' ? (
             <FeedView
-              posts={feedPosts}
+              posts={mergedFriendsFeed}
               entries={entries}
               profile={profile}
               profilesMap={allProfilesMap}
-              friendUids={friendUidSet}
+              friendCount={friendUidSet.size}
               currentUid={authUser?.uid}
               scale={scale}
               searchQuery={search}
@@ -1315,9 +1529,50 @@ export default function App() {
                 setPrefillRec(null);
                 setModalOpen(true);
               }}
+              onOpenComposer={() => setComposerOpen(true)}
+              onOpenFindFriends={() => {
+                setPeopleInitialTab('find');
+                setPeopleOpen(true);
+              }}
               onAddAttachedToLibrary={handleAddAttachedFromFeed}
               onSelectProfile={openPublicProfile}
               onToggleLike={handleTogglePostLike}
+              onOpenAuth={(mode = 'signin') => setAuthModalMode(mode)}
+              onNotify={showToast}
+            />
+          ) : viewMode === 'boards' ? (
+            <BoardsView
+              myBoards={myBoards}
+              sharedBoards={sharedBoards}
+              activeBoard={activeBoard}
+              loadingBoard={loadingBoard}
+              entries={entries}
+              profilesMap={allProfilesMap}
+              currentUid={authUser?.uid}
+              scale={scale}
+              onSelectBoard={(board) => {
+                setActiveBoard(board);
+                if (board.ownerUid) ensureProfiles([board.ownerUid]);
+              }}
+              onCloseBoard={() => {
+                setActiveBoard(null);
+                if (window.location.search.includes('board=')) {
+                  window.history.replaceState({}, '', window.location.pathname);
+                }
+              }}
+              onOpenCreateModal={() => {
+                if (!authUser) {
+                  setAuthModalMode('signin');
+                } else {
+                  setBoardModalState('create');
+                }
+              }}
+              onOpenEditModal={(board) => setBoardModalState(board)}
+              onBoardUpdated={(updated) => setActiveBoard(updated)}
+              onBoardDeleted={() => setActiveBoard(null)}
+              onAddItemToLibrary={handleAddAttachedFromFeed}
+              onSelectProfile={openPublicProfile}
+              onCopyBoardLink={handleCopyBoardLink}
               onOpenAuth={(mode = 'signin') => setAuthModalMode(mode)}
               onNotify={showToast}
             />
@@ -1339,6 +1594,7 @@ export default function App() {
               <ProfileView
                 profile={viewedProfile || profile}
                 entries={viewedProfile ? viewedEntries : entries}
+                boards={viewedProfile ? viewedBoards : myPublicProfileBoards}
                 friendsList={viewedProfile ? viewedFriends : myFriendsList}
                 friendRelation={viewedRelation}
                 scale={scale}
@@ -1350,6 +1606,7 @@ export default function App() {
                   setViewedProfile(null);
                   setViewedEntries([]);
                   setViewedFriends([]);
+                  setViewedBoards([]);
                   setViewMode('feed');
                   if (window.location.search) {
                     window.history.replaceState({}, '', window.location.pathname);
@@ -1359,6 +1616,15 @@ export default function App() {
                 onOpenPeople={(tab) => {
                   setPeopleInitialTab(tab);
                   setPeopleOpen(true);
+                }}
+                onOpenBoard={(board) => {
+                  setActiveBoard(board);
+                  setViewMode('boards');
+                }}
+                onManageBoards={() => {
+                  setViewedProfile(null);
+                  setActiveBoard(null);
+                  setViewMode('boards');
                 }}
                 onSelectFriend={openPublicProfile}
                 onSendFriendRequest={
@@ -1561,6 +1827,36 @@ export default function App() {
         />
       )}
 
+      {/* Create / Edit / Share Media Board Modal */}
+      {boardModalState && authUser && (
+        <BoardModal
+          currentUid={authUser.uid}
+          initialBoard={boardModalState === 'create' ? null : boardModalState}
+          friends={myFriendsList}
+          profilesMap={allProfilesMap}
+          onClose={() => setBoardModalState(null)}
+          onSaved={(savedBoard, isNew) => {
+            setActiveBoard(savedBoard);
+            setViewMode('boards');
+            showToast(
+              isNew ? `Created board "${savedBoard.title}"` : `Saved "${savedBoard.title}"`
+            );
+          }}
+          onCopyLink={handleCopyBoardLink}
+        />
+      )}
+
+      {/* New Post / Ask for Recs Popup Modal */}
+      {composerOpen && authUser && (
+        <PostComposerModal
+          currentUid={authUser.uid}
+          entries={entries}
+          scale={scale}
+          onClose={() => setComposerOpen(false)}
+          onPublished={showToast}
+        />
+      )}
+
       {/* Recommend Media to a Friend Modal */}
       {recommendTarget && authUser && (
         <RecommendModal
@@ -1581,6 +1877,7 @@ export default function App() {
       {/* Notifications Bell Modal (Friend Requests + Recommendations + Feed Activity) */}
       {notificationsOpen && authUser && (
         <NotificationsModal
+          entries={entries}
           incomingRequests={incomingRequests}
           recommendations={recommendations}
           activityNotifications={activityNotifications}
@@ -1606,6 +1903,9 @@ export default function App() {
             setViewedProfile(null);
             setViewMode('feed');
             setHighlightedPostId(postId);
+          }}
+          onOpenSharedBoard={(boardId) => {
+            openBoardById(boardId);
           }}
         />
       )}

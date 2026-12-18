@@ -60,7 +60,7 @@ export interface RecommendationRecord extends RecommendationPayload {
   createdAt: number;
 }
 
-export type FeedPostKind = 'post' | 'rec_request';
+export type FeedPostKind = 'post' | 'rec_request' | 'rating';
 export type FeedMediaFocus = 'any' | MediaEntry['type'];
 
 export interface AttachedPostMedia {
@@ -88,6 +88,8 @@ export interface FeedPostRecord {
   likedBy: string[];
   commentCount: number;
   createdAt: number;
+  /** True only for legacy friend library items synthesized from users/{uid}/entries before feed sync existed */
+  isLegacyLibraryItem?: boolean;
 }
 
 export interface PostCommentRecord {
@@ -102,12 +104,43 @@ export interface ActivityNotificationRecord {
   id: string;
   toUid: string;
   fromUid: string;
-  type: 'like' | 'comment';
+  type: 'like' | 'comment' | 'board_share';
   postId: string;
   postExcerpt: string;
   commentText?: string | null;
   read: boolean;
   createdAt: number;
+}
+
+export type BoardVisibility = 'public' | 'private';
+
+export interface BoardItem {
+  id: string;
+  type: MediaEntry['type'];
+  isSong?: boolean;
+  title: string;
+  creator: string;
+  albumTitle?: string | null;
+  year: number | null;
+  rating?: number | null;
+  coverUrl?: string | null;
+  coverSeed: number;
+  deezerAlbumId?: number | null;
+  itunesCollectionId?: number | null;
+  note?: string;
+}
+
+export interface BoardRecord {
+  id: string;
+  ownerUid: string;
+  title: string;
+  description: string;
+  visibility: BoardVisibility;
+  showOnProfile: boolean;
+  sharedWithUids: string[];
+  items: BoardItem[];
+  createdAt: number;
+  updatedAt: number;
 }
 
 export function makeFriendshipPairId(uidA: string, uidB: string): {
@@ -485,11 +518,12 @@ export async function deleteAllCloudUserData(uid: string, handle?: string): Prom
     }
   }
 
-  // 6. Delete user's community feed posts and activity notifications
-  const [myPosts, sentNotifs, recvNotifs] = await Promise.all([
+  // 6. Delete user's feed posts, activity notifications, and boards
+  const [myPosts, sentNotifs, recvNotifs, myBoards] = await Promise.all([
     getDocs(query(collection(db, 'posts'), where('authorUid', '==', uid))),
     getDocs(query(collection(db, 'notifications'), where('fromUid', '==', uid))),
     getDocs(query(collection(db, 'notifications'), where('toUid', '==', uid))),
+    getDocs(query(collection(db, 'boards'), where('ownerUid', '==', uid))),
   ]);
   for (const pDoc of myPosts.docs) {
     const commentsSnap = await getDocs(collection(db, 'posts', pDoc.id, 'comments'));
@@ -515,6 +549,15 @@ export async function deleteAllCloudUserData(uid: string, handle?: string): Prom
     if (seenNotifIds.has(nDoc.id)) continue;
     seenNotifIds.add(nDoc.id);
     batch.delete(nDoc.ref);
+    opCount++;
+    if (opCount >= 400) {
+      await batch.commit();
+      batch = writeBatch(db);
+      opCount = 0;
+    }
+  }
+  for (const bDoc of myBoards.docs) {
+    batch.delete(bDoc.ref);
     opCount++;
     if (opCount >= 400) {
       await batch.commit();
@@ -973,7 +1016,12 @@ function docToFeedPost(id: string, data: Record<string, any>): FeedPostRecord {
   return {
     id,
     authorUid: String(data.authorUid || ''),
-    kind: data.kind === 'rec_request' ? 'rec_request' : 'post',
+    kind:
+      data.kind === 'rec_request'
+        ? 'rec_request'
+        : data.kind === 'rating'
+          ? 'rating'
+          : 'post',
     mediaFocus: data.mediaFocus || 'any',
     text: String(data.text || ''),
     attachedMedia: linkedMedia[0] ?? null,
@@ -1002,7 +1050,12 @@ function docToActivityNotification(
     id,
     toUid: String(data.toUid || ''),
     fromUid: String(data.fromUid || ''),
-    type: data.type === 'comment' ? 'comment' : 'like',
+    type:
+      data.type === 'comment'
+        ? 'comment'
+        : data.type === 'board_share'
+          ? 'board_share'
+          : 'like',
     postId: String(data.postId || ''),
     postExcerpt: String(data.postExcerpt || ''),
     commentText:
@@ -1012,18 +1065,180 @@ function docToActivityNotification(
   };
 }
 
-export function subscribeToFeedPosts(
+export function makeRatingPostId(uid: string, entryId: string): string {
+  const safeEntry = entryId.replace(/[^a-zA-Z0-9._-]/g, '_');
+  return `log-${uid}-${safeEntry}`.slice(0, 128);
+}
+
+function buildPostNotificationExcerpt(post: FeedPostRecord): string {
+  const trimmed = post.text.trim();
+  if (trimmed) return trimmed.slice(0, 140);
+  const media = post.attachedMedia || post.linkedMedia[0];
+  if (media) {
+    const ratingStr = media.rating !== null ? ` (${media.rating.toFixed(1)}★)` : '';
+    return `Rated ${media.title}${ratingStr}`.slice(0, 140);
+  }
+  return 'Your post';
+}
+
+export function subscribeToFriendsFeedPosts(
+  authorUids: string[],
   onUpdate: (posts: FeedPostRecord[]) => void,
   onError?: (err: Error) => void
 ): () => void {
-  const q = query(collection(db, 'posts'), orderBy('createdAt', 'desc'), limit(60));
-  return onSnapshot(
-    q,
-    (snap) => {
-      onUpdate(snap.docs.map((d) => docToFeedPost(d.id, d.data())));
-    },
-    (err) => onError?.(err)
+  const unique = Array.from(new Set(authorUids.filter(Boolean)));
+  if (unique.length === 0) {
+    onUpdate([]);
+    return () => {};
+  }
+
+  // Firestore `in` queries support up to 30 values per query — chunk cleanly
+  const chunks: string[][] = [];
+  for (let i = 0; i < unique.length; i += 30) {
+    chunks.push(unique.slice(i, i + 30));
+  }
+
+  const chunkResults = new Map<number, FeedPostRecord[]>();
+  const emitMerged = () => {
+    const dedup = new Map<string, FeedPostRecord>();
+    chunkResults.forEach((list) => {
+      for (const item of list) {
+        dedup.set(item.id, item);
+      }
+    });
+    const sorted = Array.from(dedup.values()).sort((a, b) => b.createdAt - a.createdAt);
+    onUpdate(sorted);
+  };
+
+  const unsubs = chunks.map((chunk, idx) => {
+    const q = query(collection(db, 'posts'), where('authorUid', 'in', chunk));
+    return onSnapshot(
+      q,
+      (snap) => {
+        chunkResults.set(
+          idx,
+          snap.docs.map((d) => docToFeedPost(d.id, d.data()))
+        );
+        emitMerged();
+      },
+      (err) => onError?.(err)
+    );
+  });
+
+  return () => {
+    unsubs.forEach((u) => u());
+  };
+}
+
+export async function syncEntryToFeed(
+  uid: string,
+  entry: MediaEntry
+): Promise<void> {
+  const postId = makeRatingPostId(uid, entry.id);
+  const ref = doc(db, 'posts', postId);
+  const media: AttachedPostMedia = {
+    type: entry.type,
+    isSong: false,
+    title: entry.title,
+    creator: entry.creator,
+    albumTitle: null,
+    year: entry.year,
+    rating: entry.rating,
+    coverUrl: entry.coverUrl || null,
+    coverSeed: entry.coverSeed,
+    deezerAlbumId: entry.deezerAlbumId ?? null,
+    itunesCollectionId: entry.itunesCollectionId ?? null,
+  };
+  const cleanMedia = sanitizeAttachedMedia(media);
+  const cleanText = (entry.notes || '').trim().slice(0, 1500);
+
+  const existing = await getDoc(ref);
+  if (existing.exists()) {
+    await updateDoc(ref, {
+      text: cleanText,
+      attachedMedia: cleanMedia,
+      linkedMedia: [cleanMedia],
+    });
+  } else {
+    await setDoc(ref, {
+      id: postId,
+      authorUid: uid,
+      kind: 'rating',
+      mediaFocus: entry.type,
+      text: cleanText,
+      attachedMedia: cleanMedia,
+      linkedMedia: [cleanMedia],
+      likedBy: [],
+      commentCount: 0,
+      createdAt: entry.addedAt || Date.now(),
+    });
+  }
+}
+
+export async function deleteRatingFeedPost(
+  uid: string,
+  entryId: string
+): Promise<void> {
+  const postId = makeRatingPostId(uid, entryId);
+  const ref = doc(db, 'posts', postId);
+  const snap = await getDoc(ref);
+  if (!snap.exists()) return;
+  await deleteFeedPost(postId);
+}
+
+export async function fetchFriendsLibraryActivity(
+  friendUids: string[],
+  perFriendLimit = 12
+): Promise<FeedPostRecord[]> {
+  const unique = Array.from(new Set(friendUids.filter(Boolean)));
+  if (unique.length === 0) return [];
+
+  const results = await Promise.all(
+    unique.map(async (fUid) => {
+      try {
+        const snap = await getDocs(
+          query(
+            collection(db, 'users', fUid, 'entries'),
+            orderBy('addedAt', 'desc'),
+            limit(perFriendLimit)
+          )
+        );
+        return snap.docs.map((d): FeedPostRecord => {
+          const entry = docToEntry(d.id, d.data());
+          const media: AttachedPostMedia = {
+            type: entry.type,
+            isSong: false,
+            title: entry.title,
+            creator: entry.creator,
+            albumTitle: null,
+            year: entry.year,
+            rating: entry.rating,
+            coverUrl: entry.coverUrl || null,
+            coverSeed: entry.coverSeed,
+            deezerAlbumId: entry.deezerAlbumId ?? null,
+            itunesCollectionId: entry.itunesCollectionId ?? null,
+          };
+          return {
+            id: makeRatingPostId(fUid, entry.id),
+            authorUid: fUid,
+            kind: 'rating',
+            mediaFocus: entry.type,
+            text: entry.notes || '',
+            attachedMedia: media,
+            linkedMedia: [media],
+            likedBy: [],
+            commentCount: 0,
+            createdAt: entry.addedAt || Date.now(),
+            isLegacyLibraryItem: true,
+          };
+        });
+      } catch {
+        return [];
+      }
+    })
   );
+
+  return results.flat().sort((a, b) => b.createdAt - a.createdAt);
 }
 
 export async function createFeedPost(opts: {
@@ -1097,7 +1312,7 @@ export async function togglePostLike(
         fromUid: myUid,
         type: 'like',
         postId: post.id,
-        postExcerpt: post.text.slice(0, 140),
+        postExcerpt: buildPostNotificationExcerpt(post),
         read: false,
         createdAt: Date.now(),
       }).catch(console.error);
@@ -1154,7 +1369,7 @@ export async function addPostComment(
       fromUid: authorUid,
       type: 'comment',
       postId: post.id,
-      postExcerpt: post.text.slice(0, 140),
+      postExcerpt: buildPostNotificationExcerpt(post),
       commentText: cleanText.slice(0, 300),
       read: false,
       createdAt: now,
@@ -1201,4 +1416,265 @@ export async function markActivityNotificationsRead(ids: string[]): Promise<void
 
 export async function deleteActivityNotification(id: string): Promise<void> {
   await deleteDoc(doc(db, 'notifications', id));
+}
+
+// ============================================================================
+// MEDIA COLLAGE BOARDS (PUBLIC / PRIVATE, PROFILE SHOWCASE, PRIVATE SHARING)
+// ============================================================================
+
+function parseBoardItem(raw: any, idx: number): BoardItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  if (!['book', 'music', 'movie', 'tv'].includes(raw.type)) return null;
+  return {
+    id: String(raw.id || `bi-${idx}`),
+    type: raw.type,
+    isSong: Boolean(raw.isSong),
+    title: String(raw.title || 'Untitled'),
+    creator: String(raw.creator || ''),
+    albumTitle:
+      typeof raw.albumTitle === 'string' && raw.albumTitle ? raw.albumTitle : null,
+    year: typeof raw.year === 'number' ? raw.year : null,
+    rating: typeof raw.rating === 'number' ? raw.rating : null,
+    coverUrl:
+      typeof raw.coverUrl === 'string' && raw.coverUrl ? raw.coverUrl : null,
+    coverSeed: typeof raw.coverSeed === 'number' ? raw.coverSeed : 17,
+    deezerAlbumId:
+      typeof raw.deezerAlbumId === 'number' ? raw.deezerAlbumId : null,
+    itunesCollectionId:
+      typeof raw.itunesCollectionId === 'number' ? raw.itunesCollectionId : null,
+    note: typeof raw.note === 'string' ? raw.note : '',
+  };
+}
+
+function sanitizeBoardItem(item: BoardItem): Record<string, unknown> {
+  const clean: Record<string, unknown> = {
+    id: (item.id || `bi-${Date.now()}`).slice(0, 128),
+    type: item.type,
+    title: (item.title || 'Untitled').slice(0, 200),
+    creator: (item.creator || '').slice(0, 200),
+    year: typeof item.year === 'number' ? item.year : null,
+    coverSeed: typeof item.coverSeed === 'number' ? item.coverSeed : 17,
+  };
+  if (item.isSong) {
+    clean.isSong = true;
+  }
+  if (item.albumTitle) {
+    clean.albumTitle = item.albumTitle.slice(0, 200);
+  }
+  if (typeof item.rating === 'number' && item.rating >= 0.5 && item.rating <= 5.0) {
+    clean.rating = item.rating;
+  }
+  if (isSafeImageUrl(item.coverUrl || undefined)) {
+    clean.coverUrl = item.coverUrl!.slice(0, 300000);
+  }
+  if (typeof item.deezerAlbumId === 'number' && item.deezerAlbumId >= 0) {
+    clean.deezerAlbumId = item.deezerAlbumId;
+  }
+  if (typeof item.itunesCollectionId === 'number' && item.itunesCollectionId >= 0) {
+    clean.itunesCollectionId = item.itunesCollectionId;
+  }
+  if (item.note && item.note.trim()) {
+    clean.note = item.note.trim().slice(0, 300);
+  }
+  return clean;
+}
+
+function docToBoard(id: string, data: Record<string, any>): BoardRecord {
+  const items: BoardItem[] = Array.isArray(data.items)
+    ? data.items
+        .map((raw, i) => parseBoardItem(raw, i))
+        .filter((x): x is BoardItem => Boolean(x))
+    : [];
+
+  return {
+    id,
+    ownerUid: String(data.ownerUid || ''),
+    title: String(data.title || 'Untitled Board'),
+    description: String(data.description || ''),
+    visibility: data.visibility === 'private' ? 'private' : 'public',
+    showOnProfile: Boolean(data.showOnProfile),
+    sharedWithUids: Array.isArray(data.sharedWithUids)
+      ? data.sharedWithUids.map(String).filter(Boolean)
+      : [],
+    items,
+    createdAt: typeof data.createdAt === 'number' ? data.createdAt : Date.now(),
+    updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : Date.now(),
+  };
+}
+
+function notifyBoardShareRecipients(
+  fromUid: string,
+  recipientUids: string[],
+  boardId: string,
+  boardTitle: string
+) {
+  const now = Date.now();
+  for (const toUid of recipientUids) {
+    if (!toUid || toUid === fromUid) continue;
+    const notifId = `bshare-${boardId}-${toUid}`.slice(0, 128);
+    setDoc(doc(db, 'notifications', notifId), {
+      id: notifId,
+      toUid,
+      fromUid,
+      type: 'board_share',
+      postId: boardId,
+      postExcerpt: boardTitle.slice(0, 140),
+      read: false,
+      createdAt: now,
+    }).catch(console.error);
+  }
+}
+
+export function subscribeToMyBoards(
+  uid: string,
+  onUpdate: (boards: BoardRecord[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const q = query(collection(db, 'boards'), where('ownerUid', '==', uid));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => docToBoard(d.id, d.data()))
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      onUpdate(list);
+    },
+    (err) => onError?.(err)
+  );
+}
+
+export function subscribeToSharedBoards(
+  uid: string,
+  onUpdate: (boards: BoardRecord[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const q = query(collection(db, 'boards'), where('sharedWithUids', 'array-contains', uid));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => docToBoard(d.id, d.data()))
+        .filter((b) => b.ownerUid !== uid)
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      onUpdate(list);
+    },
+    (err) => onError?.(err)
+  );
+}
+
+export async function fetchPublicProfileBoards(uid: string): Promise<BoardRecord[]> {
+  const snap = await getDocs(
+    query(
+      collection(db, 'boards'),
+      where('ownerUid', '==', uid),
+      where('visibility', '==', 'public')
+    )
+  );
+  return snap.docs
+    .map((d) => docToBoard(d.id, d.data()))
+    .filter((b) => b.showOnProfile)
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export async function fetchBoardById(boardId: string): Promise<BoardRecord | null> {
+  const snap = await getDoc(doc(db, 'boards', boardId));
+  if (!snap.exists()) return null;
+  return docToBoard(snap.id, snap.data());
+}
+
+export async function createBoard(opts: {
+  ownerUid: string;
+  title: string;
+  description: string;
+  visibility: BoardVisibility;
+  showOnProfile: boolean;
+  sharedWithUids?: string[];
+  items?: BoardItem[];
+}): Promise<BoardRecord> {
+  const boardId = `brd-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const now = Date.now();
+  const cleanTitle = (opts.title || 'Untitled Board').trim().slice(0, 120) || 'Untitled Board';
+  const cleanDesc = (opts.description || '').trim().slice(0, 500);
+  const cleanShared = Array.from(
+    new Set((opts.sharedWithUids || []).filter((u) => u && u !== opts.ownerUid))
+  ).slice(0, 50);
+  const cleanItems = (opts.items || []).slice(0, 40);
+
+  const payload = {
+    id: boardId,
+    ownerUid: opts.ownerUid,
+    title: cleanTitle,
+    description: cleanDesc,
+    visibility: opts.visibility,
+    showOnProfile: opts.visibility === 'public' ? Boolean(opts.showOnProfile) : false,
+    sharedWithUids: cleanShared,
+    items: cleanItems.map(sanitizeBoardItem),
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  await setDoc(doc(db, 'boards', boardId), payload);
+
+  if (cleanShared.length > 0) {
+    notifyBoardShareRecipients(opts.ownerUid, cleanShared, boardId, cleanTitle);
+  }
+
+  return docToBoard(boardId, payload);
+}
+
+export async function updateBoard(
+  board: BoardRecord,
+  patch: Partial<{
+    title: string;
+    description: string;
+    visibility: BoardVisibility;
+    showOnProfile: boolean;
+    sharedWithUids: string[];
+    items: BoardItem[];
+  }>
+): Promise<BoardRecord> {
+  const nextVisibility = patch.visibility ?? board.visibility;
+  const nextTitle = (patch.title ?? board.title).trim().slice(0, 120) || 'Untitled Board';
+  const nextDesc = (patch.description ?? board.description).trim().slice(0, 500);
+  const nextShowOnProfile =
+    nextVisibility === 'public'
+      ? patch.showOnProfile ?? board.showOnProfile
+      : false;
+  const nextShared = Array.from(
+    new Set(
+      (patch.sharedWithUids ?? board.sharedWithUids).filter(
+        (u) => u && u !== board.ownerUid
+      )
+    )
+  ).slice(0, 50);
+  const nextItems = (patch.items ?? board.items).slice(0, 40);
+  const now = Date.now();
+
+  const fullDoc = {
+    id: board.id,
+    ownerUid: board.ownerUid,
+    title: nextTitle,
+    description: nextDesc,
+    visibility: nextVisibility,
+    showOnProfile: nextShowOnProfile,
+    sharedWithUids: nextShared,
+    items: nextItems.map(sanitizeBoardItem),
+    createdAt: board.createdAt,
+    updatedAt: now,
+  };
+
+  await setDoc(doc(db, 'boards', board.id), fullDoc);
+
+  // Notify any newly added recipients when sharing a board
+  const prevSet = new Set(board.sharedWithUids);
+  const newlyAdded = nextShared.filter((u) => !prevSet.has(u));
+  if (newlyAdded.length > 0) {
+    notifyBoardShareRecipients(board.ownerUid, newlyAdded, board.id, nextTitle);
+  }
+
+  return docToBoard(board.id, fullDoc);
+}
+
+export async function deleteBoard(boardId: string): Promise<void> {
+  await deleteDoc(doc(db, 'boards', boardId));
 }
